@@ -295,3 +295,50 @@ python3 summarize.py results-submitted
 python3 demo_table.py results-demo/baseline.json results-demo/pinned.json results-demo/stress.json
 python3 validate.py results-demo/validate-light.json results-demo/validate-workload.json
 ```
+
+## 12. Our process: attempts, failures and what we changed
+
+We did not get things right the first time. These are the main problems we hit,
+how we found them, and what we changed.
+
+1. **The course VM was slow.** We moved to our own laptop. This meant installing
+   a `bpftool` that matches our kernel. The skeleton generates `vmlinux.h` from
+   the running kernel, so the code still builds on other machines.
+2. **All zeros after merging TODO 1-6.** Our first idea was that our code was
+   wrong. Instead of guessing, we looked inside the BPF map with
+   `bpftool map dump name stats` while the observer was running: the kernel side
+   had already counted about 28 million syscalls. So the BPF code was fine; we
+   had run an old binary. After rebuilding from the merged code, `yes > /dev/null`
+   showed about 3 million syscalls per second.
+3. **Zeros again with the official `run.sh`.** Since the `yes` test worked, the
+   problem had to be in how the program was started. market-data has only 100
+   updates, so it finished before the BPF programs were attached. Our first idea
+   was to let the observer start the workload itself, but then the workload
+   would run as root, and the shared memory, the UNIX socket and `updates.log`
+   would belong to root. We chose a small wrapper that waits on a FIFO instead:
+   the workloads run as our normal user, and only the observer uses `sudo`. We
+   did not use `sleep` to guess when the observer is ready; it says `READY`.
+4. **The last second was lost.** The original loop dropped the final partial
+   interval, so a short program could produce an empty file. Now the observer
+   notices when the target exits (`pidfd`) and prints what is left.
+5. **sudo could not ask for the password.** The script starts the observer in
+   the background, where `sudo` cannot read from the keyboard. Running
+   `sudo -v` first fixed it.
+6. **Fewer syscalls, but slower.** We expected the UNIX version with 52 calls to
+   be faster than TCP with 10,043. It was slower. Reading the source showed that
+   it computes everything first and sends afterwards, so the two processes
+   cannot work in parallel. We learned to look at the program's structure, not
+   only at counters.
+7. **RSS from /proc broke the rules.** The first version of the bonus read RSS
+   from `/proc/<pid>/statm`. We replaced it with the `kmem/rss_stat`
+   tracepoint and kept `/proc` only in the `-k` option, as a cross-check.
+8. **A +330% difference in validation.** It looked like a bug. The absolute
+   values were tiny (12.7 vs 2.95 ms over about 4 s), and CPU time + runnable
+   delay matched the kernel within 0.58%. So no time was lost; the two tools
+   split it slightly differently. Under load, everything matched within 0.04%.
+9. **Pinning helped less than we expected.** On an idle machine it only reduced
+   migrations (5 to 1). This showed us that pinning alone is not isolation: when
+   every CPU is busy, you also have to keep other work off that CPU.
+10. **Repository mistakes.** A `.gitignore` line without a final newline broke
+    two rules, and we once committed a 31 MB zip by accident. We fixed both and
+    built the final archive with `git archive`, so it contains only tracked files.
