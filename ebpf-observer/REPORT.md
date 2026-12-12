@@ -3,11 +3,26 @@
 **LAZAR CRISTIANA-BIANCA and SMARANDOIU ELENA-ANDRADA**  
 ACS UPB · Operating Systems hackathon · 12 December 2026
 
-We started with a simple question. If a program makes fewer system calls, will it finish sooner?
+This report explains what we built, what we measured, and what we learned.
+In short:
 
-Our CPU-intensive UNIX socket consumer made **52 syscalls** and took **18,838 ms**. The TCP consumer made **10,043** and took **10,249 ms**. We went back to the source to see when each side computed and when it sent data. That explained why counting calls alone missed part of the story.
-
-We then kept the TCP workload fixed and changed the CPU load. The call count stayed at **10,043** in all three runs. This time we used scheduler events to see where the extra time went.
+* **The observer (TODO 1-6).** It attaches to a process and prints, every
+  second, how many system calls it made, how many failed and how long they took.
+* **A real problem found and fixed.** The official `run.sh` starts the observer
+  too late, so market-data (100 updates) finished before it was watching and we
+  got zeros. The fix: `run_synced.sh` holds the program at a "gate" until the
+  observer says READY. The observer also stops by itself when the program ends,
+  saves the last partial second, and records the real length of each sample.
+  `run.sh` itself is unchanged.
+* **What the numbers show.** Sockets cost about one syscall per message, shared
+  memory moves data without syscalls, and in io-intensive about a third of the
+  calls are `fsync`, waiting for the disk. Fewer syscalls is not always faster:
+  the UNIX consumer made 52 calls and took 18,838 ms, the TCP consumer made
+  10,043 and took 10,249 ms.
+* **Bonus: scheduler metrics.** We also measure CPU time, context switches and
+  time spent waiting for a CPU. They match the kernel's own accounting within
+  0.04% under load, and they explain why the same program ran 29% slower when
+  every CPU was busy.
 
 ## 1. How to run
 
