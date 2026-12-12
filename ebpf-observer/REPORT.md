@@ -164,7 +164,7 @@ What we measured:
   and 16 beyond start-up. The 100 updates themselves cost no syscalls: the
   100-slot buffer holds all of them, so nobody has to wait.
 * **cpu-intensive shm:** 44 syscalls in total although the run lasted 73-82
-  one-second samples, so practically 0 syscalls per second. All the time is spent computing
+  one-second samples, so practically 0 syscalls per second. All the time is spent computingthat they dont overlap, also, they need context etc sincer it will be new conversations. also we dont want to overcomplicate using all of
   (Collatz) and polling in user space. (This variant processes 50,000 values with
   different parameters, so its duration is not comparable with the socket variants.)
 * **io-intensive shm:** here synchronization becomes visible. The consumer is slow

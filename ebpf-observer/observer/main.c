@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -20,6 +21,12 @@
 #define SAMPLE_INTERVAL_SEC 1
 #define NSEC_PER_SEC 1000000000LL
 #define NSEC_PER_MSEC 1000000LL
+
+/* Both stats structs are made only of __u64 counters: we add them word by word. */
+_Static_assert(sizeof(struct syscall_stats) % sizeof(__u64) == 0,
+	       "syscall_stats must be __u64 counters only");
+_Static_assert(sizeof(struct sched_stats) % sizeof(__u64) == 0,
+	       "sched_stats must be __u64 counters only");
 
 static volatile sig_atomic_t stopping;
 
@@ -43,61 +50,59 @@ static int parse_pid(const char *str, pid_t *pid)
 	return 0;
 }
 
-static void stats_add(struct syscall_stats *dst,
-			  const struct syscall_stats *src)
+static void u64_add(void *dst, const void *src, size_t size)
 {
-	int b;
+	__u64 *d = dst;
+	const __u64 *s = src;
+	size_t i;
 
-	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
-		dst->duration_hist[b] += src->duration_hist[b];
-
-	dst->errors += src->errors;
-	dst->unmatched_exits += src->unmatched_exits;
-	dst->start_failures += src->start_failures;
+	for (i = 0; i < size / sizeof(__u64); i++)
+		d[i] += s[i];
 }
 
-static void stats_sub(struct syscall_stats *dst,
-			  const struct syscall_stats *src)
+static void u64_sub(void *dst, const void *src, size_t size)
 {
-	int b;
+	__u64 *d = dst;
+	const __u64 *s = src;
+	size_t i;
 
-	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
-		dst->duration_hist[b] -= src->duration_hist[b];
-
-	dst->errors -= src->errors;
-	dst->unmatched_exits -= src->unmatched_exits;
-	dst->start_failures -= src->start_failures;
+	for (i = 0; i < size / sizeof(__u64); i++)
+		d[i] -= s[i];
 }
 
-static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
-			   int ncpus, struct syscall_stats *total)
+static bool u64_is_zero(const void *p, size_t size)
+{
+	const __u64 *v = p;
+	size_t i;
+
+	for (i = 0; i < size / sizeof(__u64); i++)
+		if (v[i])
+			return false;
+	return true;
+}
+
+/*
+ * Sum the per-CPU values of a one-entry PERCPU_ARRAY into *total.
+ * A user-space lookup returns one value per possible CPU, back to back;
+ * each value is rounded up to 8 bytes, which our __u64-only structs already are.
+ */
+static int read_percpu_sum(const struct bpf_map *map, void *percpu, int ncpus,
+			   void *total, size_t size)
 {
 	__u32 zero = 0;
 	int cpu;
 	int err;
 
-	/*
-	 * A PERCPU_ARRAY lookup from user space returns one value per
-	 * possible CPU, laid out back to back, so the buffer must hold
-	 * ncpus entries (struct size is already a multiple of 8 bytes).
-	 */
 	err = bpf_map__lookup_elem(map, &zero, sizeof(zero), percpu,
-				   (size_t)ncpus * sizeof(*percpu), 0);
+				   (size_t)ncpus * size, 0);
 	if (err)
 		return err;
 
-	memset(total, 0, sizeof(*total));
+	memset(total, 0, size);
 	for (cpu = 0; cpu < ncpus; cpu++)
-		stats_add(total, &percpu[cpu]);
+		u64_add(total, (char *)percpu + (size_t)cpu * size, size);
 
 	return 0;
-}
-
-static bool stats_is_zero(const struct syscall_stats *s)
-{
-	static const struct syscall_stats zero;
-
-	return memcmp(s, &zero, sizeof(zero)) == 0;
 }
 
 static long long ts_ns(const struct timespec *ts)
@@ -113,33 +118,181 @@ static long long now_ns(void)
 	return ts_ns(&ts);
 }
 
+/* RSS snapshot from /proc/<pid>/statm (field 2, in pages). -1 if unavailable. */
+static long long read_rss_bytes(pid_t pid)
+{
+	unsigned long long size, resident;
+	char path[64];
+	FILE *f;
+	int n;
+
+	snprintf(path, sizeof(path), "/proc/%d/statm", pid);
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	n = fscanf(f, "%llu %llu", &size, &resident);
+	fclose(f);
+	if (n != 2)
+		return -1;
+	return (long long)(resident * (unsigned long long)sysconf(_SC_PAGESIZE));
+}
+
+/*
+ * The kernel's own accounting, summed over the live threads, for validation:
+ *   /proc/<pid>/task/<tid>/schedstat: time on CPU (ns), time waiting on a
+ *     run queue (ns), number of timeslices
+ *   /proc/<pid>/task/<tid>/status: voluntary_ctxt_switches,
+ *     nonvoluntary_ctxt_switches
+ * These are lifetime counters of each thread; threads that exited drop out.
+ */
+struct kernel_acct {
+	unsigned long long cpu_ns;
+	unsigned long long runq_ns;
+	unsigned long long vol;
+	unsigned long long invol;
+};
+
+static int read_kernel_acct(pid_t pid, struct kernel_acct *k)
+{
+	char path[300], line[256];
+	unsigned long long a, b, c, v;
+	struct dirent *e;
+	DIR *dir;
+	FILE *f;
+
+	memset(k, 0, sizeof(*k));
+	snprintf(path, sizeof(path), "/proc/%d/task", pid);
+	dir = opendir(path);
+	if (!dir)
+		return -1;
+
+	while ((e = readdir(dir))) {
+		if (e->d_name[0] == '.')
+			continue;
+
+		snprintf(path, sizeof(path), "/proc/%d/task/%s/schedstat", pid,
+			 e->d_name);
+		f = fopen(path, "r");
+		if (f) { /* the thread may have exited since readdir() */
+			if (fscanf(f, "%llu %llu %llu", &a, &b, &c) == 3) {
+				k->cpu_ns += a;
+				k->runq_ns += b;
+			}
+			fclose(f);
+		}
+
+		snprintf(path, sizeof(path), "/proc/%d/task/%s/status", pid,
+			 e->d_name);
+		f = fopen(path, "r");
+		if (f) {
+			while (fgets(line, sizeof(line), f)) {
+				if (sscanf(line, "voluntary_ctxt_switches: %llu",
+					   &v) == 1)
+					k->vol += v;
+				else if (sscanf(line,
+						"nonvoluntary_ctxt_switches: %llu",
+						&v) == 1)
+					k->invol += v;
+			}
+			fclose(f);
+		}
+	}
+	closedir(dir);
+	return 0;
+}
+
+static void print_hist(const char *name, const __u64 *h, int n)
+{
+	int b;
+
+	printf(",\"%s\":[", name);
+	for (b = 0; b < n; b++)
+		printf("%s%llu", b ? "," : "", (unsigned long long)h[b]);
+	printf("]");
+}
+
+struct sample {
+	const struct syscall_stats *sys;  /* interval delta */
+	const struct sched_stats *sched;  /* interval delta */
+	unsigned long long cpu_time_ns;   /* cumulative since attach */
+	long long interval_ns;            /* real elapsed time (CLOCK_MONOTONIC) */
+	long long rss_bytes;              /* snapshot, -1 if unavailable */
+	bool partial;
+	bool have_kernel;                 /* -k: kernel accounting deltas */
+	long long k_cpu_ns, k_runq_ns, k_vol, k_invol;
+};
+
 /*
  * Returns 0 on success, -1 if stdout could not be written (e.g. disk full).
- * interval_ms is the real elapsed time of this sample (CLOCK_MONOTONIC);
  * partial marks the last sample, cut short by target exit or a signal.
  */
-static int print_sample(pid_t pid, const struct syscall_stats *s,
-			long long interval_ms, bool partial)
+static int print_sample(pid_t pid, const struct sample *x)
 {
+	const struct syscall_stats *s = x->sys;
+	const struct sched_stats *c = x->sched;
 	unsigned long long calls = 0;
+	double cpu_pct = 0;
 	int b;
 
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		calls += s->duration_hist[b];
+	if (x->interval_ns > 0)
+		cpu_pct = 100.0 * (double)c->cpu_time_ns / (double)x->interval_ns;
 
 	printf("{\"timestamp\":%lld,\"pid\":%d", (long long)time(NULL), pid);
+
+	/* syscalls */
 	printf(",\"syscall_count\":%llu", calls);
 	printf(",\"syscall_errors\":%llu", (unsigned long long)s->errors);
 	printf(",\"unmatched_exits\":%llu",
 	       (unsigned long long)s->unmatched_exits);
 	printf(",\"start_failures\":%llu",
 	       (unsigned long long)s->start_failures);
-	printf(",\"syscall_duration_histogram\":[");
-	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
-		printf("%s%llu", b ? "," : "",
-		       (unsigned long long)s->duration_hist[b]);
-	printf("],\"interval_ms\":%lld,\"partial\":%s}\n", interval_ms,
-	       partial ? "true" : "false");
+	print_hist("syscall_duration_histogram", s->duration_hist,
+		   SYSCALL_HIST_BUCKETS);
+
+	/* CPU */
+	printf(",\"cpu_time_ms\":%.3f", (double)x->cpu_time_ns / NSEC_PER_MSEC);
+	printf(",\"cpu_percent\":%.2f", cpu_pct);
+
+	/* context switches and migrations (interval) */
+	printf(",\"context_switches\":%llu",
+	       (unsigned long long)(c->switches_voluntary +
+				    c->switches_involuntary));
+	printf(",\"voluntary_switches\":%llu",
+	       (unsigned long long)c->switches_voluntary);
+	printf(",\"involuntary_switches\":%llu",
+	       (unsigned long long)c->switches_involuntary);
+	printf(",\"cpu_migrations\":%llu", (unsigned long long)c->migrations);
+
+	/* waiting for a CPU, and time off CPU (interval) */
+	printf(",\"runnable_delay_ms\":%.3f",
+	       (double)c->runnable_delay_ns / NSEC_PER_MSEC);
+	print_hist("runnable_delay_histogram_us", c->runnable_delay_hist,
+		   SCHED_HIST_BUCKETS);
+	printf(",\"off_cpu_time_ms\":%.3f", (double)c->off_cpu_ns / NSEC_PER_MSEC);
+	printf(",\"off_cpu_blocked_ms\":%.3f",
+	       (double)c->off_cpu_blocked_ns / NSEC_PER_MSEC);
+	print_hist("off_cpu_histogram_us", c->off_cpu_hist, SCHED_HIST_BUCKETS);
+
+	/* memory (snapshot) */
+	if (x->rss_bytes >= 0)
+		printf(",\"rss_bytes\":%lld", x->rss_bytes);
+	else
+		printf(",\"rss_bytes\":null");
+
+	/* -k: what the kernel's own counters say for the same interval */
+	if (x->have_kernel) {
+		printf(",\"kernel_cpu_time_ms\":%.3f",
+		       (double)x->k_cpu_ns / NSEC_PER_MSEC);
+		printf(",\"kernel_runnable_delay_ms\":%.3f",
+		       (double)x->k_runq_ns / NSEC_PER_MSEC);
+		printf(",\"kernel_voluntary_switches\":%lld", x->k_vol);
+		printf(",\"kernel_involuntary_switches\":%lld", x->k_invol);
+	}
+
+	printf(",\"interval_ms\":%lld,\"partial\":%s}\n",
+	       x->interval_ns / NSEC_PER_MSEC, x->partial ? "true" : "false");
 
 	/* printf() errors are sticky in the stream: check once, after flush. */
 	if (fflush(stdout) || ferror(stdout))
@@ -176,13 +329,20 @@ static int signal_ready(const char *path)
 
 static void usage(const char *prog)
 {
-	fprintf(stderr, "Usage: %s [-r READY_FIFO] PID\n", prog);
+	fprintf(stderr,
+		"Usage: %s [-k] [-r READY_FIFO] PID\n"
+		"  -k  also print the kernel's own accounting (/proc schedstat\n"
+		"      and ctxt_switches) for each interval, for validation\n",
+		prog);
 }
 
 int main(int argc, char **argv)
 {
 	struct syscall_stats prev = {0}, cur, delta;
+	struct sched_stats sprev = {0}, scur, sdelta;
+	struct kernel_acct kprev = {0}, kcur;
 	struct syscall_stats *percpu = NULL;
+	struct sched_stats *spercpu = NULL;
 	struct observer_bpf *skel = NULL;
 	const char *ready_path = NULL;
 	struct sigaction sa = {0};
@@ -190,6 +350,8 @@ int main(int argc, char **argv)
 	long long next_ns, last_ns, interval_ns;
 	struct pollfd pfd;
 	bool emitted = false;
+	bool kernel_check = false;
+	bool have_kprev = false;
 	int pidfd = -1;
 	int ret = 1;
 	int ncpus;
@@ -197,8 +359,11 @@ int main(int argc, char **argv)
 	int err;
 	int opt;
 
-	while ((opt = getopt(argc, argv, "r:")) != -1) {
+	while ((opt = getopt(argc, argv, "kr:")) != -1) {
 		switch (opt) {
+		case 'k':
+			kernel_check = true;
+			break;
 		case 'r':
 			ready_path = optarg;
 			break;
@@ -220,7 +385,8 @@ int main(int argc, char **argv)
 	}
 
 	percpu = calloc(ncpus, sizeof(*percpu));
-	if (!percpu) {
+	spercpu = calloc(ncpus, sizeof(*spercpu));
+	if (!percpu || !spercpu) {
 		perror("calloc");
 		goto out;
 	}
@@ -283,6 +449,10 @@ int main(int argc, char **argv)
 	}
 	fprintf(stderr, "Watching PID %d; Ctrl-C to stop.\n", pid);
 
+	/* Baseline for the kernel-accounting deltas. */
+	if (kernel_check)
+		have_kprev = read_kernel_acct(pid, &kprev) == 0;
+
 	/* Absolute deadlines: work done per sample does not add drift. */
 	interval_ns = SAMPLE_INTERVAL_SEC * NSEC_PER_SEC;
 	last_ns = now_ns();
@@ -292,6 +462,7 @@ int main(int argc, char **argv)
 		long long now = now_ns();
 		long long left = next_ns - now;
 		struct timespec timeout;
+		struct sample x = {0};
 		bool exited = false;
 		bool final;
 		int n;
@@ -315,24 +486,49 @@ int main(int argc, char **argv)
 		if (!final && now < next_ns)
 			continue; /* woken early, nothing to report yet */
 
-		err = read_totals(skel->maps.stats, percpu, ncpus, &cur);
+		err = read_percpu_sum(skel->maps.stats, percpu, ncpus, &cur,
+				      sizeof(cur));
+		if (!err)
+			err = read_percpu_sum(skel->maps.sched, spercpu, ncpus,
+					      &scur, sizeof(scur));
 		if (err) {
 			fprintf(stderr, "Failed to read stats: %s\n",
 				strerror(-err));
 			goto out;
 		}
 		delta = cur;
-		stats_sub(&delta, &prev);
+		u64_sub(&delta, &prev, sizeof(delta));
 		prev = cur;
+		sdelta = scur;
+		u64_sub(&sdelta, &sprev, sizeof(sdelta));
+		sprev = scur;
+
+		x.sys = &delta;
+		x.sched = &sdelta;
+		x.cpu_time_ns = scur.cpu_time_ns;
+		x.interval_ns = now - last_ns;
+		x.partial = final && now < next_ns;
+		x.rss_bytes = exited ? -1 : read_rss_bytes(pid);
+
+		if (kernel_check && !exited && read_kernel_acct(pid, &kcur) == 0) {
+			if (have_kprev) {
+				x.have_kernel = true;
+				x.k_cpu_ns = (long long)(kcur.cpu_ns - kprev.cpu_ns);
+				x.k_runq_ns = (long long)(kcur.runq_ns - kprev.runq_ns);
+				x.k_vol = (long long)(kcur.vol - kprev.vol);
+				x.k_invol = (long long)(kcur.invol - kprev.invol);
+			}
+			kprev = kcur;
+			have_kprev = true;
+		}
 
 		/*
 		 * Final sample: report the leftover partial interval, but skip
 		 * an all-zero tail unless nothing was printed at all.
 		 */
-		if (!final || !stats_is_zero(&delta) || !emitted) {
-			if (print_sample(pid, &delta,
-					 (now - last_ns) / NSEC_PER_MSEC,
-					 final && now < next_ns)) {
+		if (!final || !u64_is_zero(&delta, sizeof(delta)) ||
+		    !u64_is_zero(&sdelta, sizeof(sdelta)) || !emitted) {
+			if (print_sample(pid, &x)) {
 				fprintf(stderr, "Failed to write output: %s\n",
 					strerror(errno));
 				goto out;
@@ -358,5 +554,6 @@ out:
 	if (pidfd >= 0)
 		close(pidfd);
 	free(percpu);
+	free(spercpu);
 	return ret;
 }
