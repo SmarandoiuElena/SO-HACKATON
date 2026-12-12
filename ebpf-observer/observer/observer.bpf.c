@@ -72,19 +72,45 @@ int on_sys_enter(void *ctx)
 	return 0;
 }
 
+//TODO3
 SEC("tracepoint/raw_syscalls/sys_exit")
 int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 {
-	/*
-	 * TODO 3: For target threads:
-	 *  - look up the entry timestamp; if missing, increment unmatched_exits
-	 *  - compute the duration, delete the entry from syscall_start
-	 *  - increment the matching duration_hist bucket
-	 *  - increment errors if ctx->ret < 0
-	 */
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct syscall_stats *s;
+	__u64 now, start, *startp;
+	__u32 b;
+
+	if (!is_target(pid_tgid))
+		return 0;
+
+	now = bpf_ktime_get_ns();
+	s = this_cpu_stats();
+	if (!s)
+		return 0;
+
+	startp = bpf_map_lookup_elem(&syscall_start, &pid_tgid);
+	if (!startp) {
+		/* Entry happened before we attached, or its store failed. */
+		__sync_fetch_and_add(&s->unmatched_exits, 1);
+		return 0;
+	}
+	/* Copy first: after delete, the slot can be reused by another update. */
+	start = *startp;
+	bpf_map_delete_elem(&syscall_start, &pid_tgid);
+
+	b = duration_bucket(now - start);
+	if (b >= SYSCALL_HIST_BUCKETS)
+		return 0;
+	__sync_fetch_and_add(&s->duration_hist[b], 1);
+
+	/* Only matched calls, so errors <= syscall_count in every sample. */
+	if (ctx->ret < 0)
+		__sync_fetch_and_add(&s->errors, 1);
 	return 0;
 }
 
+//TODO 4
 SEC("tracepoint/sched/sched_process_exit")
 int on_thread_exit(void *ctx)
 {
