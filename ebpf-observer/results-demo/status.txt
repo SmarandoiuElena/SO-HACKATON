@@ -1,0 +1,3 @@
+baseline exit=0
+pinned exit=0
+stress exit=0

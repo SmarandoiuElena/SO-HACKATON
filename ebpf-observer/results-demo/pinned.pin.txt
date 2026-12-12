@@ -1,0 +1,1 @@
+pinned: PID 97405 to CPU 2 before exec (valid)

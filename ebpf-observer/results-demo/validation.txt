@@ -1,0 +1,15 @@
+== /home/user-1/Desktop/facultate/jump_hack/SO-HACKATON/ebpf-observer/results-demo/validate-light.json: 6 samples, 4 compared, skipped {'first': 1, 'partial': 1, 'no -k': 0, 'thread exit': 0}
+   metric                     eBPF total   kernel total   difference     worst interval
+   cpu_time_ms                    802.72         817.26       -1.78%              4.033
+   runnable_delay_ms               12.70           2.95     +330.05%              2.558
+   voluntary_switches             790.00         790.00       +0.00%              0.000
+   involuntary_switches            36.00          36.00       +0.00%              0.000
+   cpu + runnable (ms)            815.42         820.22       -0.58%
+== /home/user-1/Desktop/facultate/jump_hack/SO-HACKATON/ebpf-observer/results-demo/validate-workload.json: 6 samples, 4 compared, skipped {'first': 1, 'partial': 1, 'no -k': 0, 'thread exit': 0}
+   metric                     eBPF total   kernel total   difference     worst interval
+   cpu_time_ms                  72947.67       72958.15       -0.01%              7.107
+   runnable_delay_ms            43463.50       43445.54       +0.04%             11.002
+   voluntary_switches           41484.00       41484.00       +0.00%              5.000
+   involuntary_switches         19197.00       19198.00       -0.01%              5.000
+   cpu + runnable (ms)         116411.17      116403.69       +0.01%
+worst interval = largest |eBPF - kernel| in one interval (ms for times, count for switches)

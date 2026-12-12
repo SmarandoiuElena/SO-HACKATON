@@ -1,0 +1,24 @@
+metric                                baseline          pinned          stress
+samples (partial)                       11 (1)          11 (1)          14 (1)
+wall time ms (sum interval_ms)           10201           10124           13153
+cpu_time_ms (last value)               10202.5         10127.4         11472.6
+avg CPU use %                            100.0           100.0            87.2
+runnable_delay_ms (total)                  1.6             1.3          1676.2
+off_cpu_time_ms (total)                    2.7             2.6          1689.2
+voluntary_switches                           2               4              12
+involuntary_switches                       151             137            1373
+cpu_migrations                               5               1              24
+runnable delay p50 (approx.)            4-8 us          4-8 us      128-256 us
+runnable delay p99 (approx.)          32-64 us        16-32 us    4096-8192 us
+syscall_count                            10043           10043           10043
+  syscalls <10us                         10035           10036            9922
+  syscalls 10-100us                          6               4             109
+  syscalls 100us-1ms                         1               3               2
+  syscalls 1-10ms                            1               0              10
+  syscalls >=10ms                            0               0               0
+p50/p99 are approximate: the histogram only gives a power-of-2 range.
+pinned: PID 97405 to CPU 2 before exec (valid)
+Run status:
+baseline exit=0
+pinned exit=0
+stress exit=0
