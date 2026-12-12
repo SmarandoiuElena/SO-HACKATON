@@ -4,6 +4,12 @@
 # the same interval (kernel_* fields). /proc is read only for this check;
 # every metric in the JSON still comes from eBPF.
 #
+# NOTE: -k was removed from the submitted observer (it reads nothing from
+# /proc). To repeat this check, build the development version first:
+#   git checkout c1cc474 -- observer/main.c && bazel build //observer
+#   ./validate.sh
+#   git checkout HEAD -- observer/main.c && bazel build //observer
+#
 # Test programs (tests/, built with gcc -O2 -pthread):
 #   light    - 2 threads, 1 ms work + 9 ms sleep: little load, small numbers
 #   workload - 2 x nproc threads, 2 ms work + 1 ms sleep: more runnable

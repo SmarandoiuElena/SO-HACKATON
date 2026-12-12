@@ -100,7 +100,6 @@ and not already waiting (`on_ts == 0 && runq_ts == 0`), set `runq_ts = now`.
 | `off_cpu_time_ms`, `off_cpu_blocked_ms`, `off_cpu_histogram_us` | from switch-in |
 | `thread_map_failures` | events skipped because `threads` was full (should be 0) |
 | `rss_bytes` | file + anon + shmem bytes from `rss`, `null` while unknown |
-| `kernel_*` (only with `-k`) | the kernel's own `/proc` numbers, cross-check only |
 
 **Histograms**: log2 of the duration in microseconds, 24 buckets. Bucket 0 is
 [0, 2) us, bucket `i` is [2^i, 2^(i+1)) us, bucket 23 is everything from about
@@ -241,8 +240,9 @@ at our first own memory event or at the first switch-out of a target thread.
 That approximate value leaves out small per-CPU amounts the kernel has not
 added in yet; each counter becomes exact the next time it changes. With
 `run_synced.sh` the target execs after we attach, so the address space is new
-and every counter is seen from zero: in our test `rss_bytes` equaled
-`kernel_rss_bytes` in every sample. If a future kernel changes the counters'
+and every counter is seen from zero: in our test (development build with
+the `/proc` cross-check) `rss_bytes` equaled the kernel's value in every
+sample. If a future kernel changes the counters'
 layout, the CO-RE check makes the approximate reading 0 instead of failing to
 load.
 
@@ -267,15 +267,16 @@ gone).
   preemptions (`yes` competing for a CPU) the two agreed (e.g. 345.4 vs 349.6
   ms). We think the kernel starts its wait clock later than the wakeup
   tracepoint fires, and on a VM waking an idle CPU is slow, but we have
-  not confirmed this. Compare with `-k` on the machine you report numbers
-  from.
+  not confirmed this.
 - `rss_bytes`: `null` until known; the first value can be slightly low (5.13);
   two updates of the same counter on two CPUs at almost the same time can
   briefly leave the older one.
 - `rss_stat` fires on every memory-counter change of every process (every page
   fault); for other processes the cost is one comparison.
-- `-k` reads `/proc` and is a validation cross-check only. Its numbers come
-  from live threads, so they drop when threads exit (e.g. with churn).
+- The comparisons with the kernel in this document were made with a
+  development build that had a `/proc` cross-check option (`-k`, commit
+  `c1cc474`). It was removed from the submitted observer, which reads nothing
+  from `/proc`.
 - Page size is fixed to 4096 bytes (x86_64), used only for the approximate RSS
   reading.
 
@@ -289,10 +290,9 @@ gone).
   state per TID and add finished periods into per-process totals.
 - **Per-CPU counters.** Each CPU updates its own copy, no shared cache line
   between CPUs. User space does the summing once per second.
-- **Same rule as the kernel for voluntary/involuntary**, so `-k` can check us
-  directly.
-- **No /proc for metrics.** Everything in the JSON (except `kernel_*` under
-  `-k`) comes from BPF maps. RSS uses the kernel's own `rss_stat` tracepoint
+- **Same rule as the kernel for voluntary/involuntary**, so our counts can be
+  checked directly against the kernel's.
+- **No /proc.** Everything in the JSON comes from BPF maps. RSS uses the kernel's own `rss_stat` tracepoint
   instead of `/proc/<pid>/statm`.
 - **Unknown is reported as unknown.** We skip periods whose start we did not
   see, and print `null` for RSS before we know it, instead of guessing.

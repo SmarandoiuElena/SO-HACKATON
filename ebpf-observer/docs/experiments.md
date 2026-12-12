@@ -94,11 +94,14 @@ PASTE results-demo/table.txt
 
 ### Method
 
-`observer -k PID` also prints the kernel's own counters for the same interval,
-read from `/proc/PID/task/*/schedstat` (CPU time, run-queue wait) and
-`/proc/PID/task/*/status` (voluntary and nonvoluntary context switches). `-k` is
-**only for this check**: every metric in the JSON comes from eBPF, and without
-`-k` the observer never opens `/proc`.
+During development the observer had a `-k` option that also printed the
+kernel's own counters for the same interval, read from
+`/proc/PID/task/*/schedstat` (CPU time, run-queue wait) and
+`/proc/PID/task/*/status` (voluntary and nonvoluntary context switches). It was
+used **only for this check** and then **removed from the submitted observer**,
+which never opens `/proc`. The eBPF code was not changed. To repeat the check,
+build the development version (commit `c1cc474`); the steps are at the top of
+`validate.sh`.
 
 Two test programs (added in `tests/`, built with `gcc -O2 -pthread`):
 
@@ -187,5 +190,6 @@ and `python3 validate.py results-demo/validate-*.json`.
   same CPU by the scheduler; we only avoid **forcing** that.
 * The validation compares against counters of the same kernel. It shows the eBPF
   logic is right, but it is not an independent clock.
-* `-k` reads `/proc`. It is opt-in, used only for validation, and never produces
-  a metric.
+* The `/proc` cross-check (`-k`) exists only in the development build
+  (commit `c1cc474`); the submitted observer has no `-k` and reads nothing from
+  `/proc`.

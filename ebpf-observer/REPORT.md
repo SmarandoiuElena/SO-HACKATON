@@ -83,7 +83,7 @@ when the observer started. With `run.sh`, laptop 1 got one all-zero sample for
 Same workload after the fix:
 
 ```json
-{"timestamp":1797079039,"pid":64829,"syscall_count":143,"syscall_errors":2,"unmatched_exits":1,"start_failures":0,"syscall_duration_histogram":[139,3,1,0,0],"interval_ms":1,"partial":true}
+{"timestamp":1797079290,"pid":70854,"syscall_count":44,"syscall_errors":2,"unmatched_exits":1,"start_failures":0,"syscall_duration_histogram":[41,2,1,0,0],"interval_ms":0,"partial":true}
 ```
 
 **What is included in the counts (measurement boundary):**
@@ -219,7 +219,7 @@ they use more CPU.
 1. **Synchronized start** (`run_synced.sh` + observer `-r READY_FIFO`).
    *What:* the observed process cannot start before the BPF programs are attached.
    *How measured:* same workload with `run.sh` (empty or all-zero file) versus
-   `run_synced.sh` (143 syscalls), section 3. *Shows:* short programs can now be
+   `run_synced.sh` (44 syscalls for market-data shm consumer), section 3. *Shows:* short programs can now be
    measured at all.
 2. **Automatic stop and final partial sample.** *What:* the observer stops when the
    target exits (`pidfd`) or on Ctrl-C / SIGTERM, and prints the last partial
@@ -273,10 +273,13 @@ they use more CPU.
 
 7. **Validation against the kernel's own accounting** (`validate.sh`,
    `validate.py`; results in `results-demo/validation.txt`).
-   *What:* checks that the new numbers are right. The observer's `-k` option also
-   prints what the kernel itself recorded for the same interval (from
-   `/proc/<pid>/task/*/schedstat` and `status`). `-k` is **only a cross-check**:
-   it is off by default and no metric comes from `/proc`.
+   *What:* checks that the new numbers are right. During development the
+   observer had a temporary `-k` option that also printed what the kernel itself
+   recorded for the same interval (from `/proc/<pid>/task/*/schedstat` and
+   `status`). We used it only for this check, then **removed it from the
+   submitted observer**, which reads nothing from `/proc`. The eBPF code was not
+   changed. To repeat the check, use the development build (commit `c1cc474`, see
+   `validate.sh`).
    *How measured:* two test programs from `tests/`, about 5 s each, comparing
    totals over the full intervals (the first and the partial last interval are
    skipped).
@@ -346,10 +349,13 @@ they use more CPU.
 * For multi-threaded targets, every new thread adds one unmatched exit: the new
   thread returns from `clone()` without having entered it. Our workloads are
   single-threaded, so this does not affect the results.
-* Scheduler metrics: CPU time is added when a thread leaves the CPU, so a
-  thread that runs for a whole interval appears in the next one and
-  `cpu_percent` can be jumpy for CPU-bound threads; threads already running or
-  waiting when we attach are only counted from their next switch.
+* Scheduler metrics: threads already running or waiting when we attach are
+  only counted from their next switch, so the first interval can be low. Stints
+  still running at sample time are added from the threads map, so CPU-bound
+  threads do not jump between intervals.
+* `rss_bytes` is `null` until it is known; the first value can be slightly low
+  and becomes exact the next time each memory counter changes
+  (`docs/design-sched-metrics.md`, section 6).
 * Percentiles from the log2 histograms are approximate (a power-of-2 range).
 * The demo is one run of each case on laptop 1 (20 CPUs); exact values change
   from run to run.
