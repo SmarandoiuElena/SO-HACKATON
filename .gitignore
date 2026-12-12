@@ -2,3 +2,4 @@ bazel-*
 hack
 ebpf-observer/MODULE.bazel.lock
 updates.log
+*.zip
