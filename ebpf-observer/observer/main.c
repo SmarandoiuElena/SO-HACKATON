@@ -185,12 +185,12 @@ static void print_hist(const char *name, const __u64 *h, int n)
 }
 
 struct sample {
-	const struct syscall_stats *sys;  /* interval delta */
-	const struct sched_stats *sched;  /* interval delta */
-	unsigned long long cpu_time_ns;   /* cumulative since attach */
-	unsigned long long cpu_delta_ns;  /* CPU time in this interval */
-	long long interval_ns;            /* real elapsed time (CLOCK_MONOTONIC) */
-	long long rss_bytes;              /* snapshot from BPF, -1 if unknown */
+	const struct syscall_stats *sys; /* interval delta */
+	const struct sched_stats *sched; /* interval delta */
+	unsigned long long cpu_time_ns;	 /* cumulative since attach */
+	unsigned long long cpu_delta_ns; /* CPU time in this interval */
+	long long interval_ns; /* real elapsed time (CLOCK_MONOTONIC) */
+	long long rss_bytes;   /* snapshot from BPF, -1 if unknown */
 	bool partial;
 };
 
@@ -245,7 +245,8 @@ static int print_sample(pid_t pid, const struct sample *x)
 	       (double)c->runnable_delay_ns / NSEC_PER_MSEC);
 	print_hist("runnable_delay_histogram_us", c->runnable_delay_hist,
 		   SCHED_HIST_BUCKETS);
-	printf(",\"off_cpu_time_ms\":%.3f", (double)c->off_cpu_ns / NSEC_PER_MSEC);
+	printf(",\"off_cpu_time_ms\":%.3f",
+	       (double)c->off_cpu_ns / NSEC_PER_MSEC);
 	printf(",\"off_cpu_blocked_ms\":%.3f",
 	       (double)c->off_cpu_blocked_ns / NSEC_PER_MSEC);
 	print_hist("off_cpu_histogram_us", c->off_cpu_hist, SCHED_HIST_BUCKETS);
@@ -255,7 +256,6 @@ static int print_sample(pid_t pid, const struct sample *x)
 		printf(",\"rss_bytes\":%lld", x->rss_bytes);
 	else
 		printf(",\"rss_bytes\":null");
-
 
 	printf(",\"interval_ms\":%lld,\"partial\":%s}\n",
 	       x->interval_ns / NSEC_PER_MSEC, x->partial ? "true" : "false");
@@ -297,7 +297,8 @@ static void usage(const char *prog)
 {
 	fprintf(stderr,
 		"Usage: %s [-r READY_FIFO] PID\n"
-		"  -r FIFO  write READY to FIFO once attached (run_synced.sh)\n",
+		"  -r FIFO  write READY to FIFO once attached "
+		"(run_synced.sh)\n",
 		prog);
 }
 
@@ -481,7 +482,6 @@ int main(int argc, char **argv)
 		x.partial = final && now < next_ns;
 		x.rss_bytes = exited ? -1 : read_bpf_rss(skel->maps.rss);
 
-
 		/*
 		 * Final sample: report the leftover partial interval, but skip
 		 * an all-zero tail unless nothing was printed at all.
@@ -498,8 +498,8 @@ int main(int argc, char **argv)
 		last_ns = now;
 
 		if (final) {
-			fprintf(stderr, "Stopping: %s\n", exited ?
-				"target exited" : "signal received");
+			fprintf(stderr, "Stopping: %s\n",
+				exited ? "target exited" : "signal received");
 			break;
 		}
 
