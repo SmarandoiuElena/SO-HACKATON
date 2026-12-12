@@ -359,3 +359,35 @@ they use more CPU.
 * Percentiles from the log2 histograms are approximate (a power-of-2 range).
 * The demo is one run of each case on laptop 1 (20 CPUs); exact values change
   from run to run.
+
+## 10. How we used LLMs
+
+We used two Claude accounts and ChatGPT, each with a separate role, so we would
+get independent opinions instead of one tool checking its own work.
+
+* **Understanding and setup:** Claude explained eBPF, the verifier, per-CPU maps,
+  PID vs TGID and futex, and helped us install the toolchain on our own laptop
+  instead of the slow VM.
+* **Code:** for TODO 1-6, the synchronized start and the scheduler metrics, an
+  LLM proposed the code; we pasted it ourselves, built it, and only kept it after
+  testing on our machine (for example `yes > /dev/null`, the failing-syscall
+  test, and the official workloads).
+* **Review:** ChatGPT acted as an independent reviewer. It noticed that the
+  official run.sh attaches the observer too late for market-data, which led to
+  `run_synced.sh`. When the tools disagreed, we tested on the real machine and
+  kept what the measurements showed.
+* **Report:** the LLMs helped us structure the text, but every number comes from
+  our own runs (`results/`, `results-demo/`, `summary.txt`), and we checked each
+  explanation against the workload source code.
+
+What we learned: the LLMs were fast at writing code, but they could not know how
+it behaves on our kernel. Several problems (a stale binary, sudo not being able
+to ask for a password in the background, a broken .gitignore line, the late
+attach) were only found by running things and looking at the output.
+
+## 11. Submitted artefacts
+
+The results we analysed are copied in `results-submitted/` and
+`results-demo/`, so running `run.sh`, `run_synced.sh` or `run_all.sh` again
+(which write to `results/`) cannot overwrite them. To compile and run everything:
+`cd ebpf-observer && bazel build //... && sudo -v && ./run_all.sh`

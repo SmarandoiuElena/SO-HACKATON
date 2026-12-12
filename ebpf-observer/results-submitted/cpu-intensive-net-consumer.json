@@ -1,0 +1,11 @@
+{"timestamp":1797079537,"pid":79087,"syscall_count":1025,"syscall_errors":1,"unmatched_exits":1,"start_failures":0,"syscall_duration_histogram":[1016,7,1,1,0],"interval_ms":1001,"partial":false}
+{"timestamp":1797079538,"pid":79087,"syscall_count":969,"syscall_errors":0,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[969,0,0,0,0],"interval_ms":999,"partial":false}
+{"timestamp":1797079539,"pid":79087,"syscall_count":958,"syscall_errors":0,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[958,0,0,0,0],"interval_ms":1000,"partial":false}
+{"timestamp":1797079540,"pid":79087,"syscall_count":966,"syscall_errors":0,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[966,0,0,0,0],"interval_ms":999,"partial":false}
+{"timestamp":1797079541,"pid":79087,"syscall_count":980,"syscall_errors":0,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[980,0,0,0,0],"interval_ms":1000,"partial":false}
+{"timestamp":1797079542,"pid":79087,"syscall_count":988,"syscall_errors":0,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[988,0,0,0,0],"interval_ms":1000,"partial":false}
+{"timestamp":1797079543,"pid":79087,"syscall_count":993,"syscall_errors":0,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[993,0,0,0,0],"interval_ms":999,"partial":false}
+{"timestamp":1797079544,"pid":79087,"syscall_count":988,"syscall_errors":0,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[988,0,0,0,0],"interval_ms":1000,"partial":false}
+{"timestamp":1797079545,"pid":79087,"syscall_count":972,"syscall_errors":0,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[971,1,0,0,0],"interval_ms":999,"partial":false}
+{"timestamp":1797079546,"pid":79087,"syscall_count":957,"syscall_errors":0,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[957,0,0,0,0],"interval_ms":1000,"partial":false}
+{"timestamp":1797079547,"pid":79087,"syscall_count":247,"syscall_errors":1,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[246,1,0,0,0],"interval_ms":252,"partial":true}
