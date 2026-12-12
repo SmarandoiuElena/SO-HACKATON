@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/types.h>
+#include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 
 #include "observer.h"
@@ -118,8 +119,67 @@ static long long now_ns(void)
 	return ts_ns(&ts);
 }
 
-/* RSS snapshot from /proc/<pid>/statm (field 2, in pages). -1 if unavailable. */
-static long long read_rss_bytes(pid_t pid)
+/*
+ * CPU time of the stints still in progress right now: now - on_ts for every
+ * target thread that is on a CPU (on_ts != 0). Without it, a thread that
+ * rarely leaves the CPU (e.g. `yes` on an idle machine) would get its CPU
+ * time only at switch-out, and cpu_percent would jump between intervals.
+ * The batch read is safe while BPF adds and deletes entries. Returns 0 on
+ * error (then only completed stints count, as before).
+ */
+static unsigned long long running_ns(const struct bpf_map *map, __u32 *keys,
+				     struct thread_state *vals)
+{
+	unsigned long long sum = 0;
+	__u32 in_batch, out_batch;
+	bool first = true;
+	long long now;
+	__u32 count, i;
+	int fd = bpf_map__fd(map);
+	int err;
+
+	for (;;) {
+		count = MAX_THREADS;
+		err = bpf_map_lookup_batch(fd, first ? NULL : &in_batch,
+					   &out_batch, keys, vals, &count,
+					   NULL);
+		if (err && errno != ENOENT)
+			return 0; /* old kernel or error: skip */
+		/* bpf_ktime_get_ns() is CLOCK_MONOTONIC, like now_ns(). */
+		now = now_ns();
+		for (i = 0; i < count; i++)
+			if (vals[i].on_ts && (long long)vals[i].on_ts < now)
+				sum += now - (long long)vals[i].on_ts;
+		if (err) /* ENOENT: that was the last batch */
+			break;
+		in_batch = out_batch;
+		first = false;
+	}
+	return sum;
+}
+
+/*
+ * RSS from the BPF "rss" map (filled by the kmem/rss_stat tracepoint):
+ * file + anonymous + shared-memory pages, in bytes. -1 if not known yet.
+ */
+static long long read_bpf_rss(const struct bpf_map *map)
+{
+	struct rss_state r;
+	__u32 zero = 0;
+
+	if (bpf_map__lookup_elem(map, &zero, sizeof(zero), &r, sizeof(r), 0))
+		return -1;
+	if (!r.valid)
+		return -1;
+	return (long long)(r.bytes[RSS_FILE] + r.bytes[RSS_ANON] +
+			   r.bytes[RSS_SHMEM]);
+}
+
+/*
+ * -k only (cross-check, never a metric): the kernel's own RSS from
+ * /proc/<pid>/statm (field 2, in pages). -1 if unavailable.
+ */
+static long long read_statm_rss(pid_t pid)
 {
 	unsigned long long size, resident;
 	char path[64];
@@ -138,7 +198,9 @@ static long long read_rss_bytes(pid_t pid)
 }
 
 /*
- * The kernel's own accounting, summed over the live threads, for validation:
+ * -k only. VALIDATION CROSS-CHECK, NOT A METRIC: the kernel's own accounting,
+ * summed over the live threads, printed next to our eBPF numbers so the two
+ * can be compared. Off by default; leave it off for real measurements.
  *   /proc/<pid>/task/<tid>/schedstat: time on CPU (ns), time waiting on a
  *     run queue (ns), number of timeslices
  *   /proc/<pid>/task/<tid>/status: voluntary_ctxt_switches,
@@ -215,11 +277,13 @@ struct sample {
 	const struct syscall_stats *sys;  /* interval delta */
 	const struct sched_stats *sched;  /* interval delta */
 	unsigned long long cpu_time_ns;   /* cumulative since attach */
+	unsigned long long cpu_delta_ns;  /* CPU time in this interval */
 	long long interval_ns;            /* real elapsed time (CLOCK_MONOTONIC) */
-	long long rss_bytes;              /* snapshot, -1 if unavailable */
+	long long rss_bytes;              /* snapshot from BPF, -1 if unknown */
 	bool partial;
 	bool have_kernel;                 /* -k: kernel accounting deltas */
 	long long k_cpu_ns, k_runq_ns, k_vol, k_invol;
+	long long k_rss;                  /* -k: /proc statm, -1 if unavailable */
 };
 
 /*
@@ -237,7 +301,8 @@ static int print_sample(pid_t pid, const struct sample *x)
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		calls += s->duration_hist[b];
 	if (x->interval_ns > 0)
-		cpu_pct = 100.0 * (double)c->cpu_time_ns / (double)x->interval_ns;
+		cpu_pct = 100.0 * (double)x->cpu_delta_ns /
+			  (double)x->interval_ns;
 
 	printf("{\"timestamp\":%lld,\"pid\":%d", (long long)time(NULL), pid);
 
@@ -264,6 +329,8 @@ static int print_sample(pid_t pid, const struct sample *x)
 	printf(",\"involuntary_switches\":%llu",
 	       (unsigned long long)c->switches_involuntary);
 	printf(",\"cpu_migrations\":%llu", (unsigned long long)c->migrations);
+	printf(",\"thread_map_failures\":%llu",
+	       (unsigned long long)c->thread_map_failures);
 
 	/* waiting for a CPU, and time off CPU (interval) */
 	printf(",\"runnable_delay_ms\":%.3f",
@@ -281,7 +348,7 @@ static int print_sample(pid_t pid, const struct sample *x)
 	else
 		printf(",\"rss_bytes\":null");
 
-	/* -k: what the kernel's own counters say for the same interval */
+	/* -k: the kernel's own counters for the same interval (cross-check) */
 	if (x->have_kernel) {
 		printf(",\"kernel_cpu_time_ms\":%.3f",
 		       (double)x->k_cpu_ns / NSEC_PER_MSEC);
@@ -289,6 +356,10 @@ static int print_sample(pid_t pid, const struct sample *x)
 		       (double)x->k_runq_ns / NSEC_PER_MSEC);
 		printf(",\"kernel_voluntary_switches\":%lld", x->k_vol);
 		printf(",\"kernel_involuntary_switches\":%lld", x->k_invol);
+		if (x->k_rss >= 0)
+			printf(",\"kernel_rss_bytes\":%lld", x->k_rss);
+		else
+			printf(",\"kernel_rss_bytes\":null");
 	}
 
 	printf(",\"interval_ms\":%lld,\"partial\":%s}\n",
@@ -331,8 +402,11 @@ static void usage(const char *prog)
 {
 	fprintf(stderr,
 		"Usage: %s [-k] [-r READY_FIFO] PID\n"
-		"  -k  also print the kernel's own accounting (/proc schedstat\n"
-		"      and ctxt_switches) for each interval, for validation\n",
+		"  -r FIFO  write READY to FIFO once attached (run_synced.sh)\n"
+		"  -k       validation cross-check only (off by default): also\n"
+		"           print the kernel's own /proc accounting (schedstat,\n"
+		"           ctxt_switches, statm) as kernel_* fields; leave it\n"
+		"           off for real measurements\n",
 		prog);
 }
 
@@ -343,6 +417,9 @@ int main(int argc, char **argv)
 	struct kernel_acct kprev = {0}, kcur;
 	struct syscall_stats *percpu = NULL;
 	struct sched_stats *spercpu = NULL;
+	struct thread_state *tvals = NULL;
+	unsigned long long cpu_prev = 0, cpu_now;
+	__u32 *tkeys = NULL;
 	struct observer_bpf *skel = NULL;
 	const char *ready_path = NULL;
 	struct sigaction sa = {0};
@@ -386,7 +463,9 @@ int main(int argc, char **argv)
 
 	percpu = calloc(ncpus, sizeof(*percpu));
 	spercpu = calloc(ncpus, sizeof(*spercpu));
-	if (!percpu || !spercpu) {
+	tkeys = calloc(MAX_THREADS, sizeof(*tkeys));
+	tvals = calloc(MAX_THREADS, sizeof(*tvals));
+	if (!percpu || !spercpu || !tkeys || !tvals) {
 		perror("calloc");
 		goto out;
 	}
@@ -505,10 +584,21 @@ int main(int argc, char **argv)
 
 		x.sys = &delta;
 		x.sched = &sdelta;
-		x.cpu_time_ns = scur.cpu_time_ns;
+		/*
+		 * Completed stints (per-CPU sum, read first) + running ones.
+		 * A stint that ends between the two reads is missed once and
+		 * counted next time; max() keeps the total from going back.
+		 */
+		cpu_now = scur.cpu_time_ns +
+			  running_ns(skel->maps.threads, tkeys, tvals);
+		if (cpu_now < cpu_prev)
+			cpu_now = cpu_prev;
+		x.cpu_time_ns = cpu_now;
+		x.cpu_delta_ns = cpu_now - cpu_prev;
+		cpu_prev = cpu_now;
 		x.interval_ns = now - last_ns;
 		x.partial = final && now < next_ns;
-		x.rss_bytes = exited ? -1 : read_rss_bytes(pid);
+		x.rss_bytes = exited ? -1 : read_bpf_rss(skel->maps.rss);
 
 		if (kernel_check && !exited && read_kernel_acct(pid, &kcur) == 0) {
 			if (have_kprev) {
@@ -517,6 +607,7 @@ int main(int argc, char **argv)
 				x.k_runq_ns = (long long)(kcur.runq_ns - kprev.runq_ns);
 				x.k_vol = (long long)(kcur.vol - kprev.vol);
 				x.k_invol = (long long)(kcur.invol - kprev.invol);
+				x.k_rss = read_statm_rss(pid);
 			}
 			kprev = kcur;
 			have_kprev = true;
@@ -555,5 +646,7 @@ out:
 		close(pidfd);
 	free(percpu);
 	free(spercpu);
+	free(tkeys);
+	free(tvals);
 	return ret;
 }
