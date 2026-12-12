@@ -50,14 +50,25 @@ static __always_inline __u32 duration_bucket(__u64 ns)
 	return 4;
 }
 
+//TODO2
 SEC("tracepoint/raw_syscalls/sys_enter")
 int on_sys_enter(void *ctx)
 {
-	/*
-	 * TODO 2: If the current thread belongs to target_tgid, store the
-	 * entry timestamp (bpf_ktime_get_ns()) in syscall_start, keyed by
-	 * pid_tgid. Increment start_failures if the update fails.
-	 */
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct syscall_stats *s;
+	__u64 ts;
+
+	/* Fires for every syscall on the system: bail out first. */
+	if (!is_target(pid_tgid))
+		return 0;
+
+	ts = bpf_ktime_get_ns();
+	if (bpf_map_update_elem(&syscall_start, &pid_tgid, &ts, BPF_ANY)) {
+		/* Usually -E2BIG: syscall_start is full. */
+		s = this_cpu_stats();
+		if (s)
+			__sync_fetch_and_add(&s->start_failures, 1);
+	}
 	return 0;
 }
 
