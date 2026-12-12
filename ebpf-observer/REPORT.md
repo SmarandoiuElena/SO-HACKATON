@@ -1,393 +1,282 @@
-# REPORT: eBPF Market Data Observer
+# eBPF Market Data Observer
 
-Team: LAZAR CRISTIANA-BIANCA, SMARANDOIU ELENA-ANDRADA. ACS UPB Operating Systems hackathon, 12 December 2026.
+**LAZAR CRISTIANA-BIANCA and SMARANDOIU ELENA-ANDRADA**  
+ACS UPB · Operating Systems hackathon · 12 December 2026
 
-All numbers below come from `results/*.json` and `summary.txt`, generated on
-**laptop 1** (bare metal, Ubuntu 24.04.4 LTS, kernel 7.0.0-44-generic, x86_64,
-clang 18.1.3, libbpf 1.7, bpftool 7.7.0, Bazel 9.3.3), one run per combination,
-with `./run_all.sh` (which uses our `run_synced.sh`).
+We started with a simple question. If a program makes fewer system calls, will it finish sooner?
+
+Our CPU-intensive UNIX socket consumer made **52 syscalls** and took **18,838 ms**. The TCP consumer made **10,043** and took **10,249 ms**. We went back to the source to see when each side computed and when it sent data. That explained why counting calls alone missed part of the story.
+
+We then kept the TCP workload fixed and changed the CPU load. The call count stayed at **10,043** in all three runs. This time we used scheduler events to see where the extra time went.
 
 ## 1. How to run
 
-```console
+We ran the experiments on laptop 1, a bare-metal x86_64 machine with Ubuntu 24.04.4 LTS, kernel `7.0.0-44-generic`, Clang 18.1.3, libbpf 1.7, bpftool 7.7.0 and Bazel 9.3.3. We ran each combination once.
+
+```bash
 cd ebpf-observer
 bazel build //...
-
-# watch any running process (Ctrl-C prints the last partial interval and stops)
-sudo ./bazel-bin/observer/observer <PID>
-
-# one workload, synchronized start (same arguments as the official run.sh)
 sudo -v
-./run_synced.sh <market-data|cpu-intensive|io-intensive> <shm|unix|net> [consumer|producer]
 
-# all 18 combinations, then the summary table
+# Run one example. The last argument can also be producer.
+./run_synced.sh market-data shm consumer
+
+# Run all 18 combinations and rebuild the summary.
 ./run_all.sh
 python3 summarize.py results > summary.txt
 ```
 
-The official `run.sh` is unchanged (kept for the before/after comparison in section 3).
+For a running process, use `sudo ./bazel-bin/observer/observer <PID>`. To run the CPU contention experiment, use `./demo.sh` with `stress-ng` and `taskset` installed. This replaces the demo files, so use a separate checkout if you want to keep those runs.
 
-## 2. How the observer works (TODO 1-6)
+We kept the original `run.sh` unchanged. We used `run_synced.sh` for the measurements in section 4. It accepts the same workload, IPC and role arguments. Section 3 explains why we needed it.
 
-* `sys_enter` (TODO 2): if the thread belongs to the target process (upper 32 bits of
-  `pid_tgid` = TGID), save `bpf_ktime_get_ns()` in the `syscall_start` hash map,
-  keyed by the full `pid_tgid` (one entry per thread). A failed store increments
-  `start_failures`.
-* `sys_exit` (TODO 3): look up the entry time. Missing means we saw the exit but not
-  the entry (`unmatched_exits`). Otherwise compute the duration, delete the entry,
-  increment the histogram bucket (TODO 1: <10us, <100us, <1ms, <10ms, >=10ms) and,
-  if `ret < 0`, `errors`.
-* `sched_process_exit` (TODO 4): delete the exiting thread's entry. `exit()` and
-  `exit_group()` enter the kernel but never return, so without this the map would
-  slowly fill up with dead threads.
-* `stats` is a `PERCPU_ARRAY`: every CPU updates its own copy, so there is no shared
-  counter between cores. User space reads all copies and sums them (TODO 6), then
-  prints the difference from the previous sample (TODO 5).
+## 2. How the observer works (TODO 1–6)
 
-Check on laptop 1, observer attached to `yes > /dev/null`:
+We wrote the observer in C using eBPF and libbpf. We needed to answer two different questions for each syscall. Does it belong to the process we are watching? Which thread started it?
 
-```json
-{"timestamp":1797074383,"pid":41666,"syscall_count":3514411,"syscall_errors":0,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[3514410,1,0,0,0]}
-```
+**Entry (TODO 2).** At `raw_syscalls/sys_enter` we compare the upper 32 bits of `pid_tgid` with the target TGID. We return immediately for other processes. For a match, we store `bpf_ktime_get_ns()` under the full `pid_tgid` in the `syscall_start` hash. That lets two threads enter syscalls at the same time. The hash is shared across CPUs because a thread can return on a different CPU. A failed insert increments `start_failures`.
 
-About 2.7-3.5 million `write()` calls per second, almost all under 10 us, no errors.
-`start_failures` is 0 in every result file, so the map never filled up.
+**Exit (TODOs 1 and 3).** At `raw_syscalls/sys_exit` we copy the start time, delete the entry and put the elapsed time in one bucket. The five ranges are under 10 µs, 10–100 µs, 100 µs–1 ms, 1–10 ms and at least 10 ms. An exact boundary goes into the higher bucket.
+
+If we missed the entry, we increment `unmatched_exits` and skip the duration. For matched calls, a negative return increments `syscall_errors`. We measure elapsed time inside the call, including any time the thread spent asleep or waiting for a CPU.
+
+**Cleanup (TODO 4).** A thread calling `exit` or `exit_group` never returns to user space. We remove its pending timestamp at `sched_process_exit` so dead threads do not fill the hash.
+
+**Sampling (TODOs 5 and 6).** Each CPU updates its own counters in a per-CPU array. Once a second, user space reads every possible CPU's copy, adds them and subtracts the previous totals. We sum the five bucket counts to get `syscall_count`. This counts a long call in the interval when it finishes.
+
+As a first check we watched `yes > /dev/null`. In one sample, 3,514,410 of 3,514,411 calls took under 10 µs. That gave us a busy target to check before trying the short workloads.
 
 ## 3. Methodology: why we added `run_synced.sh`
 
-**Problem with the official `run.sh`.** It starts the producer, then the consumer,
-and only then the observer. Loading and attaching the BPF programs takes time, and
-`market-data` has only 100 updates, so the observed process had already finished
-when the observer started. With `run.sh`, laptop 1 got one all-zero sample for
-`market-data shm consumer`:
+Our first SHM market-data consumer sample showed **0 calls**. The input has only 100 updates. The original script starts both programs before loading the observer, so the consumer could finish while the BPF programs were still loading. The zero alone could not tell us whether we had missed the run.
 
-```json
-{"timestamp":1797074742,"pid":44171,"syscall_count":0,"syscall_errors":0,"unmatched_exits":0,"start_failures":0,"syscall_duration_histogram":[0,0,0,0,0]}
-```
+We changed the launch order without editing the workloads.
 
-**Our fix (user side only, `observer.bpf.c` is unchanged):**
+1. A small shell wrapper waits on a FIFO. We give its PID to the observer.
+2. The observer opens a `pidfd`, loads the BPF programs and attaches them. Only then does it send `READY` through a second FIFO using `-r`.
+3. The script releases the wrapper. It calls `exec` to replace itself with the workload while keeping the same PID. We still give the producer a 0.5 s head start to set up the socket or shared memory.
+4. When the last target thread exits, the `pidfd` wakes the observer. It reads the counters again and prints the remaining partial interval.
 
-1. The observed program is started through a tiny wrapper that waits on a FIFO (the
-   "gate") and then `exec()`s the real binary. `exec` keeps the same PID, so the
-   observer can be attached to the PID before the workload runs.
-2. The observer opens a `pidfd` for that PID, loads and attaches the BPF programs,
-   and only then writes `READY` to a second FIFO (`-r` option).
-3. `run_synced.sh` opens the gate only after it has read `READY`. No `sleep` is used
-   to guess readiness. The producer still starts first, as in `run.sh`.
-4. The observer stops by itself when the target's last thread exits (the `pidfd`
-   becomes readable) and prints the remaining partial interval, marked
-   `"partial":true`. `interval_ms` is the real length of each sample (measured with
-   `CLOCK_MONOTONIC`).
-5. The workloads run as the normal user. Only the observer runs with `sudo`.
-
-Same workload after the fix:
+With the synchronized launcher, the [same SHM consumer](results-submitted/market-data-shm-consumer.json) gave us this row.
 
 ```json
 {"timestamp":1797079290,"pid":70854,"syscall_count":44,"syscall_errors":2,"unmatched_exits":1,"start_failures":0,"syscall_duration_histogram":[41,2,1,0,0],"interval_ms":0,"partial":true}
 ```
 
-**What is included in the counts (measurement boundary):**
+The **44 calls** include startup and cleanup. The wrapper was already waiting when we attached, which explains the single unmatched exit we saw in each of the 18 runs. We recorded no entry storage failures.
 
-* `unmatched_exits = 1` in every run: the wrapper's `read()` on the gate was already
-  waiting when the observer attached, so we see its exit but not its entry.
-* Program start-up is counted: `execve`, the dynamic loader mapping libc, and libc
-  initialization. Starting an empty program (`/bin/true`) through the same gate
-  costs **33 syscalls** (1 error). We subtract about 33 when comparing very small
-  runs (market-data).
-* `syscall_errors = 2` in most runs comes from start-up, not from the IPC: the
-  loader checks for `/etc/ld.so.preload` (does not exist) and stdio checks whether
-  stdout is a terminal (it is `/dev/null`). The UNIX producers have one more error
-  because they `unlink()` the socket path before creating it (it does not exist yet).
-* market-data runs last about 1 ms, so they produce one partial sample. For them we
-  compare **totals**, not `avg/s`.
-* Durations are **wall time** from entry to exit. A slow syscall can be one that
-  waited (for data, a lock or the disk), not one that used a lot of CPU.
+We print whole milliseconds by rounding down. A short interval can therefore show `0` ms. The UNIX and TCP consumers both reported 1 ms. Their producers both reported 504 ms, including the wait for the consumer. We compare totals for market-data because the rates in the summary are unreliable at this scale.
+
+In a separate startup check, running `/bin/true` through the gate gave us 33 calls and 1 error. This gives a sense of how much startup matters. Different binaries can initialize differently, so we kept the raw totals. Most runs recorded 2 negative returns and the UNIX producers recorded 3. Startup checks and removing an old socket path are possible sources. We did not record the syscall names or error codes.
 
 ## 4. Results (total syscalls per run)
 
-| Workload | Role | shm | unix | net |
-|---|---|---:|---:|---:|
-| market-data (100 updates) | consumer | 44 | 143 | 143 |
-| | producer | 49 | 153 | 152 |
-| cpu-intensive (shm: 50,000 values; sockets: 10,000) | consumer | 44 | 52 | 10,043 |
-| | producer | 44 | 58 | 10,047 |
-| io-intensive (10,000 updates) | consumer | 30,015 | 30,111 | 30,113 |
-| | producer | 19,940 | 10,141 | 10,140 |
+Each cell comes from a separate run. We observed either the consumer or the producer. SHM means shared memory, UNIX means a local stream socket, and TCP uses loopback.
 
-The full table with histograms (counts and percentages) is in `summary.txt`.
+| Workload | Observed process | SHM | UNIX | TCP |
+|---|---|---:|---:|---:|
+| Market data | Consumer | 44 | 143 | 143 |
+| Market data | Producer | 49 | 153 | 152 |
+| CPU-intensive | Consumer | 44 | 52 | 10,043 |
+| CPU-intensive | Producer | 44 | 58 | 10,047 |
+| I/O-intensive | Consumer | 30,015 | 30,111 | 30,113 |
+| I/O-intensive | Producer | 19,940 | 10,141 | 10,140 |
+
+![Syscall totals for each workload, split by process and IPC mechanism](docs/img/syscalls_per_ipc.png)
+
+We collected these [18 runs](results-submitted/) before adding the scheduler metrics. The [summary](summary.txt) includes counts and percentages for every bucket. We used separate [demo runs](results-demo/) for the scheduler analysis in section 8.
 
 ## 5. Which IPC mechanism makes the most system calls? Why?
 
-**The sockets (UNIX and TCP), whenever messages are sent one by one.** With a socket,
-every message must be copied into the kernel by the sender (`send`) and out of the
-kernel by the receiver (`recv`), so each message costs at least one syscall on each
-side.
+**For market data the socket consumers tied. For CPU-intensive work TCP made the most calls. For the I/O producer SHM made the most.** We had to look at the loops on both sides to understand why the order changed.
 
-* **market-data:** 143 syscalls for the unix and net consumers versus 44 for shm.
-  Without the ~33 start-up syscalls: about **110 vs 11**. 110 is roughly one `recv`
-  per update (100), plus one final `recv` that returns 0 at the end of the stream,
-  plus connection setup.
-* **UNIX vs TCP:** the *number* of syscalls is the same (143 vs 143, 153 vs 152),
-  because it depends on how many times the program calls `send`/`recv`, not on the
-  socket type. The *cost per call* is different: the TCP producer had 27 calls
-  (17.8%) in the 10-100 us bucket versus 6 (3.9%) for UNIX. Apart from a few setup
-  calls, the two producers make the same calls, so the difference comes from the
-  100 sends. A TCP send goes through
-  the whole TCP/IP stack (on loopback), while a UNIX socket only copies the data into
-  the other side's buffer.
-* **The code matters as much as the mechanism (cpu-intensive):** the TCP version
-  sends each 4-byte value with its own `send()` and `recv()`, giving 10,043 / 10,047
-  syscalls. The UNIX version batches up to 1,024 values per `writev()` / `readv()`
-  (`IOV_BATCH_LIMIT`), giving only 52 / 58 syscalls for the same 10,000 values.
-  Fewer syscalls did not make it faster, though: the UNIX producer computes all
-  values before sending and the consumer receives all before computing, so the work
-  runs one after the other. The UNIX consumer run lasted 19 one-second samples
-  versus 11 for TCP, where producer and consumer work on different values at the
-  same time.
-* **Exception (io-intensive producer):** here shm makes the most syscalls
-  (19,940 versus ~10,140 for the sockets). See section 6.
+In market-data, each socket producer sends one record at a time. Each consumer asks for one record at a time and makes a final receive to detect the end of the stream. That fits the 143 calls we saw for each socket consumer, compared with 44 for SHM.
+
+The TCP producer had 27 calls (17.8%) in the 10–100 µs bucket. The UNIX producer had 6 (3.9%). TCP still does protocol processing on loopback. We cannot tell how much of this difference came from sending data because the histogram includes setup and every other syscall too.
+
+The CPU workload was the surprising case. Both socket versions process 10,000 values. The [TCP producer](cpu-intensive/net-sock/producer.c) sends each 4-byte result as soon as it finishes computing it. The consumer can work on that result while the producer computes the next one.
+
+The [UNIX producer](cpu-intensive/unix-sock/producer.c) computes all the values first. Its [I/O helpers](cpu-intensive/unix-sock/include/utils.h) group up to 1,024 values per `writev` or `readv`. The consumer receives the entire set before starting its own computation. That saves calls but leaves much less opportunity for the two computations to overlap. It explains how UNIX could make fewer calls and still finish later. We changed both batching and execution order between these variants, so this comparison cannot rank the two socket types by themselves.
 
 ## 6. Why does shm behave differently from the sockets?
 
-With shared memory, both processes map the same memory region (`shm_open` + `mmap`).
-Writing or reading an update is a normal memory access: **the data never passes
-through the kernel**, so it costs no syscall. The kernel is involved only for:
+Once both processes map the same pages, one can store a record and the other can load it without a syscall for the transfer. They still need to agree on when a slot is safe to use.
 
-* **setup and cleanup:** open, `mmap`, `munmap`, close, `shm_unlink`;
-* **synchronization:** the process-shared `pthread_mutex` / `pthread_cond` use
-  `futex`. A futex enters the kernel only when a process actually has to **sleep**
-  (wait) or **wake** the other one. Taking a free lock stays in user space.
+In **market-data**, all 100 records fit in the 100-slot buffer. With the producer starting first, it can finish filling the buffer before the consumer runs. That fits the low totals of 49 and 44.
 
-What we measured:
+In **CPU-intensive SHM**, the consumer checks a shared array in a loop. The producer and consumer each made 44 calls, even though we recorded 73 producer samples and 82 consumer samples. Polling and Collatz arithmetic can both use CPU without making syscalls. This version processes 50,000 values with `COLLATZ_BATCH=5000`. The socket versions use 10,000 values and `COLLATZ_BATCH=3000`. Comparing their running times as an IPC benchmark would be unfair.
 
-* **market-data shm:** 44 (consumer) and 49 (producer) syscalls in total, about 11
-  and 16 beyond start-up. The 100 updates themselves cost no syscalls: the
-  100-slot buffer holds all of them, so nobody has to wait.
-* **cpu-intensive shm:** 44 syscalls in total although the run lasted 73-82
-  one-second samples, so practically 0 syscalls per second. All the time is spent computing
-  (Collatz) and polling in user space. (This variant processes 50,000 values with
-  different parameters, so its duration is not comparable with the socket variants.)
-* **io-intensive shm:** here synchronization becomes visible. The consumer is slow
-  (it calls `fsync` after every update, section 7), so the 100-slot buffer is full
-  and the producer has to sleep until a slot is freed, for every update. That is
-  about 2 futex calls per update (sleep + wake), so **19,940 syscalls**. 9,891 of
-  them (49.6%) last 100 us-1 ms, the same range as one `fsync`: the producer is
-  really waiting for the disk, through the consumer.
-* The socket producers do not sleep for every message, because the kernel's socket
-  buffer queues many messages. The TCP producer sent all 10,000 updates in one
-  sample. The UNIX producer had 48 calls of 10 ms or more: one is `accept()` waiting
-  for the consumer to connect, and the others are most likely `send()` calls that
-  waited because the UNIX socket buffer was full (backpressure from the slow
-  consumer). Its run lasted about as long as the consumer's (4 samples versus 3).
+In **I/O-intensive SHM**, the consumer writes a log and synchronizes it after each update. If the buffer fills, the producer waits for space. The process-shared mutex and condition variable can lead to `futex` waits and wakes. A wait can also return immediately if the condition has already changed.
 
-**Conclusion:** shared memory removes the cost of *moving* data through the kernel,
-so with little waiting it makes almost no syscalls. But when producer and consumer
-must wait for each other, the waiting itself costs syscalls (futex), one or two per
-item.
+The SHM producer made **19,940 calls**, including **9,891 (49.6%)** between 100 µs and 1 ms. This fits frequent waits for the consumer. We cannot infer a fixed number of futex calls per update.
+
+The socket producers could queue data in kernel buffers. The TCP producer finished in 518 ms. The UNIX producer took 3,288 ms and had 48 calls lasting at least 10 ms. Waiting for the connection and later for buffer space could explain those long calls. These producer times tell us when sending finished. They do not tell us when the consumer finished saving the data.
 
 ## 7. How does the histogram change between cpu-intensive and io-intensive?
 
-**cpu-intensive: few syscalls, almost all fast.** The processes spend their time
-computing in user space.
+We first held the IPC mechanism and role fixed. For the TCP consumer, **99.9%** of CPU-intensive calls finished in under 10 µs. The I/O-intensive share was **62.2%**. The clearest change was in the 100 µs–1 ms bucket, which grew from **1 call to 9,998**.
 
-* net consumer: 10,043 syscalls in about 10 s (~980/s), 99.9% under 10 us;
-* unix and shm: 44-58 syscalls for the whole run (0-6 per second);
-* the few slow calls are waits: the UNIX consumer has 1 call of 10 ms or more,
-  most likely its first `readv()` waiting for the producer to finish computing.
+![CPU-intensive and I/O-intensive TCP consumer syscall durations in five disjoint buckets](docs/img/histogram_cpu_vs_io.png)
 
-**io-intensive: many syscalls and a long tail.** For every update the consumer does
-`recv` (or a futex for shm), `write` to `updates.log`, and **`fsync`**. `fsync` makes
-the process wait until the SSD confirms the data is stored.
+We then checked whether the same pattern appeared with the other IPC mechanisms.
 
-* all three consumers: ~30,000 syscalls (3 per update) in about 3 s, so
-  ~10,500 syscalls per second, about 10 times more than cpu-intensive net;
-* **33.2-33.3% of all calls (9,995-9,998, one per update) are in the 100 us-1 ms
-  bucket**: these are the `fsync` calls. Most of the others (`recv` / `write`,
-  ~62%) stay under 10 us, and ~5% are in 10-100 us;
-* the pattern is the same for shm, unix and net: in io-intensive the **disk**, not
-  the IPC mechanism, dominates;
-* the producers show the waiting too: shm producer 49.6% in 100 us-1 ms, UNIX
-  producer 48 calls of 10 ms or more (section 6).
+| I/O consumer | Calls per second | Under 10 µs | 10–100 µs | 100 µs–1 ms |
+|---|---:|---:|---:|---:|
+| SHM | 10,554 | 18,534 (61.7%) | 1,477 (4.9%) | 9,995 (33.3%) |
+| UNIX | 10,481 | 18,754 (62.3%) | 1,352 (4.5%) | 9,997 (33.2%) |
+| TCP | 10,832 | 18,718 (62.2%) | 1,389 (4.6%) | 9,998 (33.2%) |
 
-**In short:** a CPU-bound program shows rare, short syscalls (the histogram is almost
-entirely in the first bucket). An I/O-bound program shows many syscalls, and a large
-group moves to the right, because those syscalls *wait* (wall time), not because
-they use more CPU.
+All three consumers write each of the 10,000 updates to `updates.log`, call `fsync()` after each write and call it once more at the end. A buffered write can return before the data reaches storage. A sync can spend time waiting for the storage stack to report completion.
+
+That makes synchronization our first suspect for the group of calls between 100 µs and 1 ms. The similar counts across all three consumers support that explanation. We would need timings grouped by syscall to confirm it.
+
+The CPU-intensive TCP consumer averaged 980 calls per second. Its arithmetic happens between calls, so that work does not appear in the histogram. The CPU-intensive UNIX consumer had one call of at least 10 ms. Its first `readv()` may have waited for the producer to finish computing.
 
 ## 8. Improvements over the baseline (bonus)
 
-1. **Synchronized start** (`run_synced.sh` + observer `-r READY_FIFO`).
-   *What:* the observed process cannot start before the BPF programs are attached.
-   *How measured:* same workload with `run.sh` (empty or all-zero file) versus
-   `run_synced.sh` (44 syscalls for market-data shm consumer), section 3. *Shows:* short programs can now be
-   measured at all.
-2. **Automatic stop and final partial sample.** *What:* the observer stops when the
-   target exits (`pidfd`) or on Ctrl-C / SIGTERM, and prints the last partial
-   interval instead of losing it. *Example:* after Ctrl-C on `yes`,
-   `"interval_ms":667,"partial":true` with 2,353,515 syscalls. *Shows:* no lost data
-   at the end of a run and no extra all-zero lines.
-3. **Accurate intervals.** *What:* samples on absolute `CLOCK_MONOTONIC` deadlines;
-   `interval_ms` records the real length of each sample (about 1000 ms, e.g. 999).
-   *Shows:* rates use the real time, without drift.
-4. **Automation:** `run_all.sh` runs all 18 combinations and reports failures and
-   timeouts; `summarize.py` builds the table with histogram percentages
-   (`summary.txt`).
-5. **Workload bug found:** `cpu-intensive/shm/producer.c` initializes its mutex with
-   `pthread_mutex_init(&cb->mutex, NULL)`, without `PTHREAD_PROCESS_SHARED`
-   (market-data and io-intensive set it). A private mutex uses private futexes, so a
-   wake-up from the other process can be lost and the run can hang. We did not
-   modify the workload; `run_synced.sh` stops a run after 300 s and reports it
-   (no timeout happened in our final runs).
+### 8.1. Capturing short runs and automating the comparison
 
-6. **Scheduler metrics** (`observer.bpf.c`, `main.c`; design and edge cases in
-   `docs/design-sched-metrics.md`).
-   *What:* besides syscalls, the observer now shows *why* a thread is slow:
-   `cpu_time_ms` (cumulative since attach), `cpu_percent`, `context_switches`
-   (= `voluntary_switches` + `involuntary_switches`), `cpu_migrations`,
-   `runnable_delay_ms` (ready to run but waiting for a CPU), `off_cpu_time_ms`
-   and its sleeping part `off_cpu_blocked_ms`, log2 histograms in microseconds
-   for runnable delay and off-CPU periods, and `rss_bytes`.
-   *How measured:* `tp_btf` tracepoints `sched_switch`, `sched_wakeup`,
-   `sched_wakeup_new`, `sched_migrate_task`, filtered by `task->tgid`, so every
-   thread of the process is seen. A per-thread hash map (key = TID) keeps when the
-   thread went on the CPU, went off it, and became runnable:
-   * switch-out: CPU time += now - on-CPU time; if the thread is still runnable
-     (preempted) it is an involuntary switch and its wait for a CPU starts now,
-     otherwise it is voluntary (it went to sleep);
-   * wakeup: the wait for a CPU starts now;
-   * switch-in: runnable delay = now - start of the wait; off-CPU time = now -
-     switch-out time (blocked part = switch-out to wakeup).
-   Totals are kept in a per-CPU array and summed in user space, like the
-   syscall stats. The map entry of a thread is deleted when it exits.
-   `rss_bytes` comes from the `kmem/rss_stat` tracepoint (no `/proc`); it is
-   `null` until the first memory change is seen and after the target exits.
-   *Example* (market-data unix consumer, histograms shortened):
+The gate in section 3 turned a zero sample into a measurable run. We also needed to keep the last fraction of a second. Otherwise the entire 44-call SHM sample would disappear. In a separate Ctrl-C test with `yes`, the last 667 ms contained 2,353,515 calls.
 
-   ```json
-   {"syscall_count":143,...,"cpu_time_ms":0.860,"cpu_percent":73.36,"context_switches":3,"voluntary_switches":2,"involuntary_switches":1,"cpu_migrations":3,"thread_map_failures":0,"runnable_delay_ms":0.012,...,"off_cpu_time_ms":0.104,"off_cpu_blocked_ms":0.094,...,"rss_bytes":null,"interval_ms":1,"partial":true}
-   ```
+The observer waits for absolute `CLOCK_MONOTONIC` deadlines so the work of reading maps and printing JSON does not accumulate as extra sleep each second. It wakes on target exit or a stop signal and skips an empty final row if it already printed data.
 
-   *Shows:* whether a slow program is computing (CPU time), sleeping (blocked)
-   or ready but not running (runnable delay). For a trading system the last one
-   is the important one: "the thread was ready, but waited X us for a CPU".
+We used `run_all.sh` to cover both roles for each workload and IPC choice. We checked all 229 rows in the submitted matrix. Each `syscall_count` equals the sum of its five buckets. This checks how we wrote the output. It cannot detect calls missed before attachment.
 
-7. **Validation against the kernel's own accounting** (`validate.sh`,
-   `validate.py`; results in `results-demo/validation.txt`).
-   *What:* checks that the new numbers are right. During development the
-   observer had a temporary `-k` option that also printed what the kernel itself
-   recorded for the same interval (from `/proc/<pid>/task/*/schedstat` and
-   `status`). We used it only for this check, then **removed it from the
-   submitted observer**, which reads nothing from `/proc`. The eBPF code was not
-   changed. To repeat the check, use the development build (commit `c1cc474`, see
-   `validate.sh`).
-   *How measured:* two test programs from `tests/`, about 5 s each, comparing
-   totals over the full intervals (the first and the partial last interval are
-   skipped).
+While checking why a run might hang, we found that the [CPU SHM producer](cpu-intensive/shm/producer.c) initializes its mutex with `pthread_mutex_init(&cb->mutex, NULL)`. The default mutex is process-private even when its memory is shared. Using it across processes can leave a waiter asleep. We left the workload unchanged and set a 300 s timeout in the launcher. None of the submitted runs timed out.
 
-   | Test | Metric | eBPF | kernel | difference |
-   |---|---|---:|---:|---:|
-   | `workload` (2 x 20 threads, busy) | CPU time (ms) | 72,947.67 | 72,958.15 | -0.01% |
-   | | runnable delay (ms) | 43,463.50 | 43,445.54 | +0.04% |
-   | | voluntary switches | 41,484 | 41,484 | 0% |
-   | | involuntary switches | 19,197 | 19,198 | -0.01% |
-   | `light` (2 threads, mostly asleep) | CPU time (ms) | 802.72 | 817.26 | -1.78% |
-   | | runnable delay (ms) | 12.70 | 2.95 | +330% |
-   | | CPU time + runnable delay (ms) | 815.42 | 820.22 | -0.58% |
-   | | voluntary / involuntary switches | 790 / 36 | 790 / 36 | 0% |
+### 8.2. Where did the thread spend its time?
 
-   *Shows:* under load, every metric matches the kernel within 0.04% and the
-   switch counts are identical. The +330% on `light` is about a few milliseconds
-   (12.7 vs 2.95 ms over ~4 s): the observer and the kernel put the boundary
-   between "waiting" and "running" at slightly different moments, so a little
-   time is counted on the other side. CPU time + runnable delay together match
-   within 0.58%, so no time is lost; a percentage looks large only because the
-   base value is almost zero.
+A long syscall could mean waiting for data or waiting for a CPU after the data arrived. To separate those cases, we followed each target thread through scheduler events. We check the TGID of the tasks in the event because the thread that wakes our target may belong to another process.
 
-8. **Cause and effect demo** (`demo.sh`; results in `results-demo/`).
-   *What:* the same real workload (cpu-intensive, TCP, consumer, observed with
-   `run_synced.sh`) three times: alone, pinned to one CPU with `taskset`, and with
-   `stress-ng --cpu 20` keeping every CPU busy.
+| Event | What we record |
+|---|---|
+| `sched_switch` out | Add the time since switch-in to CPU time. Start an off-CPU period. If the thread is still runnable, start its CPU wait immediately. |
+| `sched_wakeup` or `sched_wakeup_new` | Start timing how long the ready thread waits to run. |
+| `sched_switch` in | Close the CPU wait and any recorded off-CPU period. For a sleeping thread, the time before wakeup is the blocked part. |
+| `sched_migrate_task` | Count a migration for the target thread. |
 
-   | | baseline | pinned | stress |
-   |---|---:|---:|---:|
-   | wall time (ms) | 10,201 | 10,124 | 13,153 |
-   | CPU time (ms) | 10,202.5 | 10,127.4 | 11,472.6 |
-   | average CPU use | 100% | 100% | 87.2% |
-   | runnable delay, total (ms) | 1.6 | 1.3 | 1,676.2 |
-   | involuntary switches | 151 | 137 | 1,373 |
-   | CPU migrations | 5 | 1 | 24 |
-   | runnable delay p50 / p99 (approx.) | 4-8 / 32-64 us | 4-8 / 16-32 us | 128-256 / 4096-8192 us |
-   | syscalls (total, 1-10 ms) | 10,043 (1) | 10,043 (0) | 10,043 (10) |
+We count a switch out while runnable as involuntary and a switch out to sleep as voluntary. We keep timestamps by TID and totals per CPU. At each sample we also look at threads still running. Otherwise a thread that kept the CPU for a whole interval could appear idle until it switched out.
 
-   *Shows:*
-   * The program does exactly the same work in all three runs (10,043 syscalls).
-   * Under stress it takes **29% longer** (13.2 s vs 10.2 s). The observer
-     explains why: the consumer was ready to run but **waited 1.68 s in total
-     for a CPU** (about 1,000 times more than alone), it was pushed off the CPU
-     9 times more often (1,373 involuntary switches), and the typical wait grew
-     from microseconds to 4-8 ms at p99. Its syscalls did not get slower because
-     of I/O; 10 of them now take 1-10 ms, most likely because the thread had to
-     wait for a CPU in the middle of them.
-   * The numbers add up: wall time = CPU time + off-CPU time
-     (11,472.6 + 1,689.2 = 13,161.8 ms vs 13,153 ms measured).
-   * CPU time also grew under stress (11.5 s vs 10.2 s) for the same work. A
-     likely reason is that the stress threads share the physical cores
-     (hyper-threads) and the clock drops under full load; we did not measure this.
-   * Pinning on an idle machine changes little: migrations drop from 5 to 1 and
-     p99 runnable delay from 32-64 us to 16-32 us. Pinning alone cannot help when
-     every CPU is busy; the fix for contention is fewer competitors or reserving
-     CPUs for the latency-critical thread.
+We report cumulative `cpu_time_ms`. To get `cpu_percent`, we divide the increase in CPU time by elapsed time and multiply by 100. Several threads can run at once, so a process can exceed 100%. The delay and off-CPU histograms group durations into powers of two in microseconds.
+
+For example, the [first baseline sample](results-demo/baseline.json) had these fields.
+
+```json
+{
+  "interval_ms": 1000,
+  "syscall_count": 1031,
+  "cpu_time_ms": 999.505,
+  "cpu_percent": 99.88,
+  "context_switches": 13,
+  "voluntary_switches": 1,
+  "involuntary_switches": 12,
+  "cpu_migrations": 4,
+  "thread_map_failures": 0,
+  "runnable_delay_ms": 0.128,
+  "off_cpu_time_ms": 1.214,
+  "off_cpu_blocked_ms": 1.088,
+  "rss_bytes": 1241088
+}
+```
+
+This consumer spent nearly the whole interval on a CPU. Its 13 switches alone would not have told us how little time it spent off the CPU.
+
+We also tracked resident memory. We add the latest file, anonymous and shared-memory counters from `kmem/rss_stat` and leave out swap. We can seed missing counters from the process's memory descriptor at switch-out. That first estimate can miss changes still held on individual CPUs. We show `null` when RSS is unknown or the process has exited. The [design notes](docs/design-sched-metrics.md) describe the edge cases.
+
+### 8.3. Checking our numbers against kernel accounting
+
+During development we wanted an independent check on the scheduler calculations. A temporary `-k` option in commit `c1cc474` read each live thread's `schedstat` and `status` from `/proc`. We removed that option from the submitted observer. Its metrics come from eBPF. The BPF code stayed the same.
+
+We ran `tests/light.c` with 2 mostly sleeping workers and `tests/workload.c` with 40 workers on 20 CPUs. In each test we kept 4 of 6 samples. We skipped the first because the two measurements started at slightly different times and the last because it was partial. For CPU time we subtracted consecutive cumulative values before comparing them.
+
+| Test | Metric | eBPF | Kernel | Difference |
+|---|---|---:|---:|---:|
+| Busy | CPU time (ms) | 72,947.67 | 72,958.15 | −0.01% |
+| Busy | Runnable delay (ms) | 43,463.50 | 43,445.54 | +0.04% |
+| Busy | Voluntary switches | 41,484 | 41,484 | +0.00% |
+| Busy | Involuntary switches | 19,197 | 19,198 | −0.01% |
+| Busy | CPU time + runnable delay (ms) | 116,411.17 | 116,403.69 | +0.01% |
+| Light | CPU time (ms) | 802.72 | 817.26 | −1.78% |
+| Light | Runnable delay (ms) | 12.70 | 2.95 | +330.05% |
+| Light | Voluntary switches | 790 | 790 | +0.00% |
+| Light | Involuntary switches | 36 | 36 | +0.00% |
+| Light | CPU time + runnable delay (ms) | 815.42 | 820.22 | −0.58% |
+
+In the busy test the voluntary counts matched and the involuntary counts differed by one. The [validation output](results-demo/validation.txt) also shows that individual intervals can disagree even when totals are close.
+
+The light test is where we would be careful. We measured **12.70 ms** of runnable delay and the kernel reported **2.95 ms**. The small denominator makes the percentage large, but the disagreement is real. The tracepoint and the scheduler may start timing a wakeup at different points. We have not isolated the cause. The closer combined total does not validate the split.
+
+### 8.4. What changed under CPU contention?
+
+We repeated the CPU-intensive TCP consumer with the same input. First we ran it alone. Then we pinned only the consumer to CPU 2 with `taskset`. Finally, we ran it unpinned with `stress-ng --cpu 20`. We kept the producer free to move in all three runs.
+
+![Elapsed time, runnable delay and involuntary switches for baseline, pinned and stressed TCP consumers](docs/img/contention_demo.png)
+
+| Metric | Baseline | Pinned | Stress |
+|---|---:|---:|---:|
+| Wall time from recorded intervals (ms) | 10,201 | 10,124 | 13,153 |
+| CPU time (ms) | 10,202.5 | 10,127.4 | 11,472.6 |
+| Average CPU use | 100.0% | 100.0% | 87.2% |
+| Runnable delay (ms) | 1.6 | 1.3 | 1,676.2 |
+| Off-CPU time (ms) | 2.7 | 2.6 | 1,689.2 |
+| Voluntary switches | 2 | 4 | 12 |
+| Involuntary switches | 151 | 137 | 1,373 |
+| CPU migrations | 5 | 1 | 24 |
+| Runnable delay p50 (µs) | 4–8 | 4–8 | 128–256 |
+| Runnable delay p99 (µs) | 32–64 | 16–32 | 4096–8192 |
+| Total syscalls | 10,043 | 10,043 | 10,043 |
+| Syscalls lasting 1–10 ms | 1 | 0 | 10 |
+
+The [three runs](results-demo/table.txt) had the same syscall count. Under stress, wall time rose from **10,201 to 13,153 ms**. We looked at off-CPU time first. Of the **1,689.2 ms** off the CPU, the thread spent **1,676.2 ms** ready to run. Most of that time went into waiting for a CPU.
+
+CPU time also increased from 10,202.5 to 11,472.6 ms. That leaves part of the slowdown unexplained. We did not measure clock frequency or contention between hardware threads. We also cannot tell which of the 10 longer syscalls included a scheduling delay.
+
+With pinning, migrations fell from 5 to 1 and wall time changed little. We did not run the pinned case under stress. The p50 and p99 values are bucket ranges. The median describes a typical wait, while p99 describes the long waits.
 
 ## 9. Limitations
 
-* One run per combination, on one machine. A VM (like the course VM) would show
-  slower syscalls and `fsync` times.
-* Start-up syscalls (~33) are included in every count (section 3).
-* Durations are wall time, not CPU time.
-* `io-intensive/net-sock-iovec` is not covered (neither `run.sh` nor `run_synced.sh`
-  supports it).
-* For multi-threaded targets, every new thread adds one unmatched exit: the new
-  thread returns from `clone()` without having entered it. Our workloads are
-  single-threaded, so this does not affect the results.
-* Scheduler metrics: threads already running or waiting when we attach are
-  only counted from their next switch, so the first interval can be low. Stints
-  still running at sample time are added from the threads map, so CPU-bound
-  threads do not jump between intervals.
-* `rss_bytes` is `null` until it is known; the first value can be slightly low
-  and becomes exact the next time each memory counter changes
-  (`docs/design-sched-metrics.md`, section 6).
-* Percentiles from the log2 histograms are approximate (a power-of-2 range).
-* The demo is one run of each case on laptop 1 (20 CPUs); exact values change
-  from run to run.
+- We ran each case once on one laptop. We cannot estimate variation between runs or predict whether the course VM would be faster or slower.
+- The syscall counts include startup. The producer and consumer were measured in separate runs. Their samples cannot be matched event by event.
+- Whole-millisecond intervals lose fractions of a millisecond. Adding them can make the displayed wall time slightly smaller than CPU time. We also read the scheduler counters and running threads separately, so a switch between reads can move time between samples.
+- For a thread already running or waiting at attachment, we may miss the start of its first interval. A thread returning from `clone()` can also produce an unmatched exit. A long wait is recorded when the thread runs again.
+- We did not validate RSS, migrations or individual latency buckets against a second source. We did not measure the observer's own overhead.
+- Neither launcher covers `io-intensive/net-sock-iovec`. We left all supplied workloads unchanged.
+
+## What we would optimize next
+
+We would use separate test programs so the original workloads stay comparable.
+
+1. **Send smaller batches as soon as they are ready.** Keep the socket type and input fixed. Vary the batch size and measure calls, time to the first result and total time. We want to keep computation on both sides going.
+2. **Test a different sync policy.** If the application can tolerate losing the latest group of updates after a crash, compare one `fsync()` per group with one per update. Measure throughput and how long each update waits to become durable.
+3. **Fix sharing before tuning SHM.** Use `PTHREAD_PROCESS_SHARED` for the CPU benchmark's mutex in a separate version. Then compare polling with a process-shared condition variable at the same Collatz settings. Measure CPU time and wakeup delay.
+4. **Separate pinning from isolation.** Repeat the stress run with the consumer pinned, then keep competing workers off that CPU. Compare p99 runnable delay and wall time. Pinning alone still lets competitors use the same CPU.
+5. **Measure the cost of observing.** Repeat the same workload with tracing off, syscall tracing alone and all metrics enabled. We already filter early and use per-CPU counters. We would measure elapsed time and throughput before deciding whether to sample the thread map less often.
 
 ## 10. How we used LLMs
 
-We used two Claude accounts and ChatGPT, each with a separate role, so we would
-get independent opinions instead of one tool checking its own work.
+We used two Claude accounts and ChatGPT. We split the work so we could get a second opinion on the code and on our interpretation of the results.
 
-* **Understanding and setup:** Claude explained eBPF, the verifier, per-CPU maps,
-  PID vs TGID and futex, and helped us install the toolchain on our own laptop
-  instead of the slow VM.
-* **Code:** for TODO 1-6, the synchronized start and the scheduler metrics, an
-  LLM proposed the code; we pasted it ourselves, built it, and only kept it after
-  testing on our machine (for example `yes > /dev/null`, the failing-syscall
-  test, and the official workloads).
-* **Review:** ChatGPT acted as an independent reviewer. It noticed that the
-  official run.sh attaches the observer too late for market-data, which led to
-  `run_synced.sh`. When the tools disagreed, we tested on the real machine and
-  kept what the measurements showed.
-* **Report:** the LLMs helped us structure the text, but every number comes from
-  our own runs (`results/`, `results-demo/`, `summary.txt`), and we checked each
-  explanation against the workload source code.
+Claude helped us set up the toolchain and understand the verifier, per-CPU maps, PID versus TGID and futexes. The two Claude sessions proposed code for the kernel and user-space parts, including TODOs 1–6, the synchronized launcher and scheduler metrics. We put the changes into our repository, built them and tested them with `yes`, a failing-syscall test and the supplied workloads.
 
-What we learned: the LLMs were fast at writing code, but they could not know how
-it behaves on our kernel. Several problems (a stale binary, sudo not being able
-to ask for a password in the background, a broken .gitignore line, the late
-attach) were only found by running things and looking at the output.
+ChatGPT reviewed the code and results. Its review of the zero sample led us to check when the observer attached. It also helped rewrite this report, check the tables against our JSON and prepare the charts from those measurements.
+
+Running the programs ourselves caught things the generated code could not tell us, including a stale binary, a background `sudo` that could not ask for a password and a broken `.gitignore` line. When the tools disagreed, we checked the source and what happened on our machine.
 
 ## 11. Submitted artefacts
 
-The results we analysed are copied in `results-submitted/` and
-`results-demo/`, so running `run.sh`, `run_synced.sh` or `run_all.sh` again
-(which write to `results/`) cannot overwrite them. To compile and run everything:
-`cd ebpf-observer && bazel build //... && sudo -v && ./run_all.sh`
+| File or directory | What to look for |
+|---|---|
+| `observer/observer.bpf.c`, `observer/observer.h`, `observer/main.c` | Tracepoints, shared structures, sampling and JSON output |
+| `run.sh`, `run_synced.sh`, `run_all.sh` | Original launcher, synchronized launcher and full set of runs |
+| [results-submitted/](results-submitted/), [summary.txt](summary.txt), `summarize.py` | Saved syscall measurements and the script that summarizes them. New runs write to `results/`. |
+| [results-demo/](results-demo/), `demo.sh`, `demo_table.py` | Contention runs, machine settings, pinning log and comparison table |
+| `tests/`, `validate.sh`, `validate.py` | Test programs and development checks. Only the earlier build supports the live `-k` check. |
+| [Design notes](docs/design-sched-metrics.md), [experiment notes](docs/experiments.md), `docs/img/` | Implementation details, experiment setup and the three figures |
+
+To check the tables from the saved data without running the workloads again, use these commands from `ebpf-observer/`.
+
+```bash
+python3 summarize.py results-submitted
+python3 demo_table.py results-demo/baseline.json results-demo/pinned.json results-demo/stress.json
+python3 validate.py results-demo/validate-light.json results-demo/validate-workload.json
+```
