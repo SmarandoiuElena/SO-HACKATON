@@ -114,6 +114,13 @@ int on_sys_exit(struct trace_event_raw_sys_exit *ctx)
 SEC("tracepoint/sched/sched_process_exit")
 int on_thread_exit(void *ctx)
 {
-	/* TODO 4: Remove the exiting target thread's entry from syscall_start. */
+	/* Runs in the context of the exiting thread (once per thread). */
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+
+	if (!is_target(pid_tgid))
+		return 0;
+
+	/* exit()/exit_group() never reach sys_exit: drop their entry here. */
+	bpf_map_delete_elem(&syscall_start, &pid_tgid);
 	return 0;
 }
