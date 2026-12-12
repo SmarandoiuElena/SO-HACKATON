@@ -19,6 +19,7 @@ int main(int argc, char **argv)
 {
 	struct counter_bpf *skel;
 	__u64 prev = 0, cur;
+	__u64 prev_err = 0, cur_err;
 	__u32 zero = 0;
 	int pid;
 
@@ -47,16 +48,22 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_signal);
 
 	/* 4. Read the map periodically and print the per-second delta. */
-	while (!stopping) {
-		sleep(1);
-		if (bpf_map__lookup_elem(skel->maps.syscall_count, &zero,
-					 sizeof(zero), &cur, sizeof(cur), 0))
-			break;
-		printf("{\"pid\":%d,\"syscalls_per_sec\":%llu}\n", pid,
-			   (unsigned long long)(cur - prev));
-		fflush(stdout);
-		prev = cur;
-	}
+	    while (!stopping) {
+        sleep(1);
+        if (bpf_map__lookup_elem(skel->maps.syscall_count, &zero,
+                     sizeof(zero), &cur, sizeof(cur), 0))
+            break;
+        if (bpf_map__lookup_elem(skel->maps.error_count, &zero,
+                     sizeof(zero), &cur_err, sizeof(cur_err), 0))
+            break;
+        printf("{\"pid\":%d,\"syscalls_per_sec\":%llu,\"errors_per_sec\":%llu}\n",
+               pid,
+               (unsigned long long)(cur - prev),
+               (unsigned long long)(cur_err - prev_err));
+        fflush(stdout);
+        prev = cur;
+        prev_err = cur_err;
+    }
 
 	counter_bpf__destroy(skel);
 	return 0;
