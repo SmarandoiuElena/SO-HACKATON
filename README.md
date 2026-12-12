@@ -59,6 +59,15 @@ The official `run.sh` is unchanged.
 | `syscall_duration_histogram` | counts for <10us, <100us, <1ms, <10ms, >=10ms |
 | `interval_ms` | real length of this sample |
 | `partial` | `true` for the last, shorter sample (target exited or Ctrl-C) |
+| `cpu_time_ms`, `cpu_percent` | CPU time (cumulative since attach) and CPU use in the interval (bonus) |
+| `context_switches`, `voluntary_switches`, `involuntary_switches` | times a thread left the CPU: to sleep / pushed off while runnable (bonus) |
+| `cpu_migrations` | threads moved to another CPU (bonus) |
+| `runnable_delay_ms`, `runnable_delay_histogram_us` | time ready to run but waiting for a CPU (bonus) |
+| `off_cpu_time_ms`, `off_cpu_blocked_ms`, `off_cpu_histogram_us` | time off the CPU, and the part spent asleep (bonus) |
+| `rss_bytes` | resident memory from the `kmem/rss_stat` tracepoint, `null` while unknown (bonus) |
+
+`sudo ./bazel-bin/observer/observer -k <PID>` also prints the kernel's own
+accounting (`kernel_*` fields, read from `/proc`) as a cross-check only.
 
 ## What we changed or added
 
@@ -71,6 +80,11 @@ The official `run.sh` is unchanged.
 | `ebpf-observer/summarize.py` | summary table with histogram percentages |
 | `ebpf-observer/results/`, `ebpf-observer/summary.txt` | our measurements (laptop 1) |
 | `ebpf-observer/REPORT.md` | analysis |
+| `ebpf-observer/demo.sh`, `demo_table.py` | contention demo: baseline / pinned / stress-ng (bonus) |
+| `ebpf-observer/validate.sh`, `validate.py` | compares scheduler metrics with the kernel's accounting (bonus) |
+| `ebpf-observer/tests/` | small test programs (`light`, `workload`, `churn`) |
+| `ebpf-observer/results-demo/` | demo and validation results |
+| `ebpf-observer/docs/` | design notes and experiment notes |
 
 The workloads (`market-data/`, `cpu-intensive/`, `io-intensive/`) are not modified.
 

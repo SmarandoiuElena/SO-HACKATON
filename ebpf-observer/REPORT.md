@@ -1,6 +1,6 @@
 # REPORT: eBPF Market Data Observer
 
-Team: <team members>. ACS UPB Operating Systems hackathon, 12 December 2026.
+Team: LAZAR CRISTIANA-BIANCA, SMARANDOIU ELENA-ANDRADA. ACS UPB Operating Systems hackathon, 12 December 2026.
 
 All numbers below come from `results/*.json` and `summary.txt`, generated on
 **laptop 1** (bare metal, Ubuntu 24.04.4 LTS, kernel 7.0.0-44-generic, x86_64,
@@ -164,7 +164,7 @@ What we measured:
   and 16 beyond start-up. The 100 updates themselves cost no syscalls: the
   100-slot buffer holds all of them, so nobody has to wait.
 * **cpu-intensive shm:** 44 syscalls in total although the run lasted 73-82
-  one-second samples, so practically 0 syscalls per second. All the time is spent computingthat they dont overlap, also, they need context etc sincer it will be new conversations. also we dont want to overcomplicate using all of
+  one-second samples, so practically 0 syscalls per second. All the time is spent computing
   (Collatz) and polling in user space. (This variant processes 50,000 values with
   different parameters, so its duration is not comparable with the socket variants.)
 * **io-intensive shm:** here synchronization becomes visible. The consumer is slow
@@ -239,6 +239,102 @@ they use more CPU.
    modify the workload; `run_synced.sh` stops a run after 300 s and reports it
    (no timeout happened in our final runs).
 
+6. **Scheduler metrics** (`observer.bpf.c`, `main.c`; design and edge cases in
+   `docs/design-sched-metrics.md`).
+   *What:* besides syscalls, the observer now shows *why* a thread is slow:
+   `cpu_time_ms` (cumulative since attach), `cpu_percent`, `context_switches`
+   (= `voluntary_switches` + `involuntary_switches`), `cpu_migrations`,
+   `runnable_delay_ms` (ready to run but waiting for a CPU), `off_cpu_time_ms`
+   and its sleeping part `off_cpu_blocked_ms`, log2 histograms in microseconds
+   for runnable delay and off-CPU periods, and `rss_bytes`.
+   *How measured:* `tp_btf` tracepoints `sched_switch`, `sched_wakeup`,
+   `sched_wakeup_new`, `sched_migrate_task`, filtered by `task->tgid`, so every
+   thread of the process is seen. A per-thread hash map (key = TID) keeps when the
+   thread went on the CPU, went off it, and became runnable:
+   * switch-out: CPU time += now - on-CPU time; if the thread is still runnable
+     (preempted) it is an involuntary switch and its wait for a CPU starts now,
+     otherwise it is voluntary (it went to sleep);
+   * wakeup: the wait for a CPU starts now;
+   * switch-in: runnable delay = now - start of the wait; off-CPU time = now -
+     switch-out time (blocked part = switch-out to wakeup).
+   Totals are kept in a per-CPU array and summed in user space, like the
+   syscall stats. The map entry of a thread is deleted when it exits.
+   `rss_bytes` comes from the `kmem/rss_stat` tracepoint (no `/proc`); it is
+   `null` until the first memory change is seen and after the target exits.
+   *Example* (market-data unix consumer, histograms shortened):
+
+   ```json
+   {"syscall_count":143,...,"cpu_time_ms":0.860,"cpu_percent":73.36,"context_switches":3,"voluntary_switches":2,"involuntary_switches":1,"cpu_migrations":3,"thread_map_failures":0,"runnable_delay_ms":0.012,...,"off_cpu_time_ms":0.104,"off_cpu_blocked_ms":0.094,...,"rss_bytes":null,"interval_ms":1,"partial":true}
+   ```
+
+   *Shows:* whether a slow program is computing (CPU time), sleeping (blocked)
+   or ready but not running (runnable delay). For a trading system the last one
+   is the important one: "the thread was ready, but waited X us for a CPU".
+
+7. **Validation against the kernel's own accounting** (`validate.sh`,
+   `validate.py`; results in `results-demo/validation.txt`).
+   *What:* checks that the new numbers are right. The observer's `-k` option also
+   prints what the kernel itself recorded for the same interval (from
+   `/proc/<pid>/task/*/schedstat` and `status`). `-k` is **only a cross-check**:
+   it is off by default and no metric comes from `/proc`.
+   *How measured:* two test programs from `tests/`, about 5 s each, comparing
+   totals over the full intervals (the first and the partial last interval are
+   skipped).
+
+   | Test | Metric | eBPF | kernel | difference |
+   |---|---|---:|---:|---:|
+   | `workload` (2 x 20 threads, busy) | CPU time (ms) | 72,947.67 | 72,958.15 | -0.01% |
+   | | runnable delay (ms) | 43,463.50 | 43,445.54 | +0.04% |
+   | | voluntary switches | 41,484 | 41,484 | 0% |
+   | | involuntary switches | 19,197 | 19,198 | -0.01% |
+   | `light` (2 threads, mostly asleep) | CPU time (ms) | 802.72 | 817.26 | -1.78% |
+   | | runnable delay (ms) | 12.70 | 2.95 | +330% |
+   | | CPU time + runnable delay (ms) | 815.42 | 820.22 | -0.58% |
+   | | voluntary / involuntary switches | 790 / 36 | 790 / 36 | 0% |
+
+   *Shows:* under load, every metric matches the kernel within 0.04% and the
+   switch counts are identical. The +330% on `light` is about a few milliseconds
+   (12.7 vs 2.95 ms over ~4 s): the observer and the kernel put the boundary
+   between "waiting" and "running" at slightly different moments, so a little
+   time is counted on the other side. CPU time + runnable delay together match
+   within 0.58%, so no time is lost; a percentage looks large only because the
+   base value is almost zero.
+
+8. **Cause and effect demo** (`demo.sh`; results in `results-demo/`).
+   *What:* the same real workload (cpu-intensive, TCP, consumer, observed with
+   `run_synced.sh`) three times: alone, pinned to one CPU with `taskset`, and with
+   `stress-ng --cpu 20` keeping every CPU busy.
+
+   | | baseline | pinned | stress |
+   |---|---:|---:|---:|
+   | wall time (ms) | 10,201 | 10,124 | 13,153 |
+   | CPU time (ms) | 10,202.5 | 10,127.4 | 11,472.6 |
+   | average CPU use | 100% | 100% | 87.2% |
+   | runnable delay, total (ms) | 1.6 | 1.3 | 1,676.2 |
+   | involuntary switches | 151 | 137 | 1,373 |
+   | CPU migrations | 5 | 1 | 24 |
+   | runnable delay p50 / p99 (approx.) | 4-8 / 32-64 us | 4-8 / 16-32 us | 128-256 / 4096-8192 us |
+   | syscalls (total, 1-10 ms) | 10,043 (1) | 10,043 (0) | 10,043 (10) |
+
+   *Shows:*
+   * The program does exactly the same work in all three runs (10,043 syscalls).
+   * Under stress it takes **29% longer** (13.2 s vs 10.2 s). The observer
+     explains why: the consumer was ready to run but **waited 1.68 s in total
+     for a CPU** (about 1,000 times more than alone), it was pushed off the CPU
+     9 times more often (1,373 involuntary switches), and the typical wait grew
+     from microseconds to 4-8 ms at p99. Its syscalls did not get slower because
+     of I/O; 10 of them now take 1-10 ms, most likely because the thread had to
+     wait for a CPU in the middle of them.
+   * The numbers add up: wall time = CPU time + off-CPU time
+     (11,472.6 + 1,689.2 = 13,161.8 ms vs 13,153 ms measured).
+   * CPU time also grew under stress (11.5 s vs 10.2 s) for the same work. A
+     likely reason is that the stress threads share the physical cores
+     (hyper-threads) and the clock drops under full load; we did not measure this.
+   * Pinning on an idle machine changes little: migrations drop from 5 to 1 and
+     p99 runnable delay from 32-64 us to 16-32 us. Pinning alone cannot help when
+     every CPU is busy; the fix for contention is fewer competitors or reserving
+     CPUs for the latency-critical thread.
+
 ## 9. Limitations
 
 * One run per combination, on one machine. A VM (like the course VM) would show
@@ -250,3 +346,10 @@ they use more CPU.
 * For multi-threaded targets, every new thread adds one unmatched exit: the new
   thread returns from `clone()` without having entered it. Our workloads are
   single-threaded, so this does not affect the results.
+* Scheduler metrics: CPU time is added when a thread leaves the CPU, so a
+  thread that runs for a whole interval appears in the next one and
+  `cpu_percent` can be jumpy for CPU-bound threads; threads already running or
+  waiting when we attach are only counted from their next switch.
+* Percentiles from the log2 histograms are approximate (a power-of-2 range).
+* The demo is one run of each case on laptop 1 (20 CPUs); exact values change
+  from run to run.
