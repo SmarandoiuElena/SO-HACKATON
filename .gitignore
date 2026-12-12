@@ -1,2 +1,3 @@
 bazel-*
 hack
+ebpf-observer/MODULE.bazel.lock
